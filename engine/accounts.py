@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from .profile import TZ_THAI
+from .storage import copy_file_atomic, read_json_file, validate_shop_slug, write_json_atomic
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 LEGACY_ROOT_SESSION = ROOT_DIR / "session.json"
@@ -37,8 +38,9 @@ def _slug_of(profile_or_slug: Any) -> str:
     if profile_or_slug is None:
         return "ratchhour"
     if isinstance(profile_or_slug, str):
-        return profile_or_slug.strip() or "ratchhour"
-    return getattr(profile_or_slug, "slug", None) or "ratchhour"
+        return validate_shop_slug(profile_or_slug)
+    raw = getattr(profile_or_slug, "slug", None) or "ratchhour"
+    return validate_shop_slug(raw)
 
 
 def normalize_account_id(account_id: Optional[str]) -> str:
@@ -49,7 +51,12 @@ def normalize_account_id(account_id: Optional[str]) -> str:
 
 
 def _shop_dir(slug: str) -> Path:
-    return get_sessions_dir() / slug
+    safe_slug = validate_shop_slug(slug)
+    base = get_sessions_dir().resolve()
+    target = (base / safe_slug).resolve()
+    if target.parent != base:
+        raise ValueError(f"ชื่อร้านไม่ถูกต้อง: {slug!r}")
+    return target
 
 
 def _accounts_meta_file(slug: str) -> Path:
@@ -57,16 +64,14 @@ def _accounts_meta_file(slug: str) -> Path:
 
 
 def _write_json_atomic(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    write_json_atomic(path, data)
 
 
 def _legacy_session_candidates(slug: str) -> List[Path]:
+    safe_slug = validate_shop_slug(slug)
     sdir = get_sessions_dir()
-    cands = [sdir / f"{slug}.json"]
-    if slug == "ratchhour" and sdir.resolve() == (ROOT_DIR / "sessions").resolve():
+    cands = [sdir / f"{safe_slug}.json"]
+    if safe_slug == "ratchhour" and sdir.resolve() == (ROOT_DIR / "sessions").resolve():
         cands.append(LEGACY_ROOT_SESSION)
     return cands
 
@@ -78,45 +83,56 @@ def _migrate_legacy_session(slug: str) -> None:
         return
     for legacy in _legacy_session_candidates(slug):
         if legacy.exists() and legacy.is_file():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_suffix(".json.tmp")
-            shutil.copy2(legacy, tmp)
-            tmp.replace(target)
+            copy_file_atomic(legacy, target)
             return
 
 
-def _read_accounts_raw(slug: str) -> List[Dict[str, Any]]:
+def _read_accounts_raw(slug: str, *, strict: bool = False) -> Optional[List[Dict[str, Any]]]:
+    """Read account metadata. Returns None (non-strict) if an existing file is unreadable/corrupt."""
     meta = _accounts_meta_file(slug)
     if not meta.exists():
         return []
     try:
-        data = json.loads(meta.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            out = []
-            seen = set()
-            for item in data:
-                if not isinstance(item, dict):
-                    continue
-                aid = str(item.get("id") or "").strip()
-                if not aid or not _VALID_ID_RE.match(aid) or aid in seen:
-                    continue
-                seen.add(aid)
-                out.append({
-                    "id": aid,
-                    "label": str(item.get("label") or (DEFAULT_ACCOUNT_LABEL if aid == DEFAULT_ACCOUNT_ID else aid)).strip(),
-                    "default_phone": str(item.get("default_phone") or "").strip(),
-                    "created_at": str(item.get("created_at") or datetime.now(TZ_THAI).isoformat()),
-                })
-            return out
+        data = read_json_file(meta, default_factory=list, strict=True)
     except Exception:
-        pass
-    return []
+        if strict:
+            raise
+        return None
+    if not isinstance(data, list):
+        if strict:
+            raise ValueError(f"ไฟล์ {meta.name} ผิดรูปแบบ (ต้องเป็น JSON list)")
+        return None
+    out = []
+    seen = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("id") or "").strip()
+        if not aid or not _VALID_ID_RE.match(aid) or aid in seen:
+            continue
+        seen.add(aid)
+        out.append({
+            "id": aid,
+            "label": str(item.get("label") or (DEFAULT_ACCOUNT_LABEL if aid == DEFAULT_ACCOUNT_ID else aid)).strip(),
+            "default_phone": str(item.get("default_phone") or "").strip(),
+            "created_at": str(item.get("created_at") or datetime.now(TZ_THAI).isoformat()),
+        })
+    return out
 
 
-def ensure_shop_accounts(slug: str) -> List[Dict[str, Any]]:
+def ensure_shop_accounts(slug: str, *, strict: bool = False) -> List[Dict[str, Any]]:
     """Ensure legacy session is migrated and at least the default account metadata exists."""
+    slug = validate_shop_slug(slug)
     _migrate_legacy_session(slug)
-    accounts = _read_accounts_raw(slug)
+    accounts = _read_accounts_raw(slug, strict=strict)
+    if accounts is None:
+        # Existing accounts.json failed to read/parse — return in-memory default WITHOUT wiping disk!
+        return [{
+            "id": DEFAULT_ACCOUNT_ID,
+            "label": DEFAULT_ACCOUNT_LABEL,
+            "default_phone": "",
+            "created_at": datetime.now(TZ_THAI).isoformat(),
+        }]
     has_default = any(a["id"] == DEFAULT_ACCOUNT_ID for a in accounts)
     if not has_default:
         default_entry = {
@@ -179,7 +195,7 @@ def create_account(
     if len(cleaned_label) > 40:
         raise ValueError("ชื่อเรียกบัญชีต้องไม่เกิน 40 ตัวอักษร")
 
-    accounts = ensure_shop_accounts(slug)
+    accounts = ensure_shop_accounts(slug, strict=True)
     existing_ids = {a["id"] for a in accounts}
     acc_id = f"acc_{uuid.uuid4().hex[:6]}"
     while acc_id in existing_ids:
@@ -205,7 +221,7 @@ def update_account(
 ) -> Dict[str, Any]:
     slug = _slug_of(profile_or_slug)
     acc_id = normalize_account_id(account_id)
-    accounts = ensure_shop_accounts(slug)
+    accounts = ensure_shop_accounts(slug, strict=True)
     target = None
     for item in accounts:
         if item["id"] == acc_id:
@@ -233,7 +249,7 @@ def delete_account(profile_or_slug: Any, account_id: str) -> bool:
     acc_id = normalize_account_id(account_id)
     if acc_id == DEFAULT_ACCOUNT_ID:
         raise ValueError("ไม่สามารถลบบัญชีหลัก (default) ได้")
-    accounts = ensure_shop_accounts(slug)
+    accounts = ensure_shop_accounts(slug, strict=True)
     new_accounts = [a for a in accounts if a["id"] != acc_id]
     if len(new_accounts) == len(accounts):
         raise KeyError(f"ไม่พบบัญชี '{acc_id}' ในร้าน '{slug}'")

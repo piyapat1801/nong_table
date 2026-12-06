@@ -17,9 +17,11 @@ async def api_list_presets(shop: Optional[str] = Query(default=None)):
 
 @router.post("/api/presets")
 async def api_create_preset(body: CreatePresetRequest):
-    state.require_shop_exists(body.shop)
+    safe_slug = state.require_shop_exists(body.shop)
     try:
-        preset = preset_store.create_preset(body.dict())
+        payload = body.model_dump()
+        payload["shop"] = safe_slug
+        preset = preset_store.create_preset(payload)
     except ValueError as e:
         raise HTTPException(400, str(e))
     state.broadcast("presets_update", {"presets": preset_store.list_presets()})

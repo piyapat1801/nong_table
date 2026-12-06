@@ -46,19 +46,28 @@ export const JobEditDialog: React.FC<JobEditDialogProps> = ({
 
   useEffect(() => {
     if (!job || !open) return;
-    setAccountId(job.account_id || 'default');
+    const accs = shop?.accounts || [];
+    const rawAcc = job.account_id || 'default';
+    const validAcc = accs.some(a => a.id === rawAcc)
+      ? rawAcc
+      : (accs.find(a => a.session.exists)?.id || accs[0]?.id || 'default');
+    setAccountId(validAcc);
     setName(job.name || '');
     setPhone(job.phone || '');
     setPerson(job.person || 4);
     setTargetDate(job.target_date || '');
-    setArrivalTime(job.options?.arrival_time || '');
+    const defaultArrival = shop?.arrival_plans?.[0]?.time || '';
+    setArrivalTime(job.options?.arrival_time || defaultArrival);
     setSeatsText((job.options?.seat_override || []).join(', '));
     setStrictSeats(Boolean(job.options?.strict_seats));
     setAutoOpenPayment(job.auto_open_payment !== false);
-  }, [job, open]);
+    // Re-initialize only when dialog opens or switches to a different job id
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [job?.id, open]);
 
   if (!job) return null;
 
+  const isEditable = job.status === 'queued' || job.status === 'countdown';
   const accounts = shop?.accounts || [];
   const arrivalPlans = shop?.arrival_plans || [];
   const minDate = getBangkokDateStr(Date.now(), 0);
@@ -66,6 +75,7 @@ export const JobEditDialog: React.FC<JobEditDialogProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isEditable) return;
     const seats = seatsText
       .split(/[,\s]+/)
       .map(s => s.trim().toUpperCase())
@@ -91,6 +101,11 @@ export const JobEditDialog: React.FC<JobEditDialogProps> = ({
       subtitle={`${job.shop_name} · ยกเลิก timer เก่าและตั้งเวลาใหม่ให้อัตโนมัติ`}
     >
       <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+        {!isEditable && (
+          <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+            งานนี้เปลี่ยนสถานะเป็น <strong className="font-mono">{job.status}</strong> แล้ว จึงไม่สามารถบันทึกการแก้ไขได้
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-muted-foreground">วันที่จอง</label>
@@ -213,7 +228,7 @@ export const JobEditDialog: React.FC<JobEditDialogProps> = ({
           <Button type="button" variant="outline" size="sm" onClick={onClose}>
             ยกเลิก
           </Button>
-          <Button type="submit" size="sm" disabled={saving || !phone.trim() || !targetDate}>
+          <Button type="submit" size="sm" disabled={saving || !isEditable || !phone.trim() || !targetDate}>
             <Save className="h-3.5 w-3.5" />
             <span>{saving ? 'กำลังบันทึก...' : 'บันทึกการแก้ไข'}</span>
           </Button>

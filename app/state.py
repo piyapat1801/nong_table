@@ -10,9 +10,10 @@ from fastapi import HTTPException
 
 from engine import accounts as account_store
 from engine.booking import get_history_file
-from engine.power import KeepAwakeManager
-from engine.profile import SHOPS_DIR, TZ_THAI, load_profile
+from engine.power import get_keep_awake_manager
+from engine.profile import TZ_THAI, load_profile
 from engine.session import ROOT_DIR, get_session_file
+from engine.storage import get_shops_dir, resolve_shop_file, validate_shop_slug, write_json_atomic
 
 WEB_DIST = ROOT_DIR / "web" / "dist"
 LOGS_DIR = ROOT_DIR / "logs"
@@ -50,13 +51,15 @@ active_payments: Dict[str, Dict[str, Any]] = {} # key -> {pw, browser, ctx, page
 payment_locks: Dict[str, asyncio.Lock] = {}     # key -> per-url open/close lock
 jobs: Dict[str, Dict[str, Any]] = {}            # job_id -> dict
 job_tasks: Dict[str, asyncio.Task] = {}         # job_id -> asyncio.Task
+job_locks: Dict[str, asyncio.Lock] = {}         # job_id -> per-job edit/cancel/delete lock
+background_tasks: Set[asyncio.Task] = set()     # tracked fire-and-forget tasks (auto-open, telegram)
 group_win_events: Dict[str, asyncio.Event] = {} # group_id -> asyncio.Event
 editing_job_ids: Set[str] = set()               # job_ids temporarily paused during in-place edit
 seatmap_cache: Dict[str, Dict[str, Any]] = {}   # date_str -> {ts, state, fetched_at}
 seatmap_locks: Dict[str, asyncio.Lock] = {}     # date_str -> single-flight Playwright lock
 floor_image_lock: Optional[asyncio.Lock] = None
 server_shutting_down: bool = False
-keep_awake_mgr = KeepAwakeManager()
+keep_awake_mgr = get_keep_awake_manager()
 
 
 def get_lock(store: Dict[str, asyncio.Lock], key: str) -> asyncio.Lock:
@@ -74,6 +77,20 @@ def get_floor_lock() -> asyncio.Lock:
     return floor_image_lock
 
 
+def track_background_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return task
+
+
+def parse_account_id(account_id: Optional[str]) -> str:
+    try:
+        return account_store.normalize_account_id(account_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 def acct_key(slug: str, account_id: Optional[str] = None) -> str:
     acc = account_store.normalize_account_id(account_id)
     return f"{slug}:{acc}"
@@ -86,9 +103,34 @@ def broadcast(event: str, data: Any) -> None:
         try:
             q.put_nowait(payload)
         except asyncio.QueueFull:
+            # Force slow/stalled client stream to close cleanly so EventSource reconnects & resyncs
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
             dead.append(q)
     for q in dead:
         sse_subscribers.discard(q)
+
+
+def close_all_sse() -> None:
+    """Signal all open SSE generators to terminate cleanly on shutdown."""
+    for q in list(sse_subscribers):
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        try:
+            q.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+    sse_subscribers.clear()
 
 
 def thai_short(d: date) -> str:
@@ -100,14 +142,33 @@ def thai_full(d: date) -> str:
 
 
 def list_shop_slugs() -> List[str]:
-    slugs = sorted(p.stem for p in SHOPS_DIR.glob("*.json"))
+    shops_dir = get_shops_dir()
+    if not shops_dir.exists():
+        return []
+    slugs = sorted(p.stem for p in shops_dir.glob("*.json"))
     order = {"ratchhour": 0, "praao": 1}
     return sorted(slugs, key=lambda s: (order.get(s, 99), s))
 
 
-def require_shop_exists(slug: str) -> None:
-    if not (SHOPS_DIR / f"{slug}.json").exists():
-        raise HTTPException(404, f"ไม่พบร้าน '{slug}'")
+def require_shop_exists(slug: str) -> str:
+    try:
+        safe_slug = validate_shop_slug(slug)
+        path = resolve_shop_file(safe_slug)
+    except ValueError:
+        raise HTTPException(400, f"ชื่อร้านไม่ถูกต้อง: '{slug}'")
+    if not path.exists():
+        raise HTTPException(404, f"ไม่พบร้าน '{safe_slug}'")
+    return safe_slug
+
+
+def load_shop_profile(slug: str):
+    safe_slug = require_shop_exists(slug)
+    try:
+        return load_profile(safe_slug)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(500, str(e))
 
 
 def serialize_account(profile, acc_meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -138,8 +199,8 @@ def serialize_account(profile, acc_meta: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def serialize_shop(slug: str) -> Dict[str, Any]:
-    profile = load_profile(slug)
-    raw_accounts = account_store.list_accounts(slug)
+    profile = load_shop_profile(slug)
+    raw_accounts = account_store.list_accounts(profile.slug)
     accounts = [serialize_account(profile, a) for a in raw_accounts]
     default_acc = next(
         (a for a in accounts if a["id"] == account_store.DEFAULT_ACCOUNT_ID),
@@ -171,7 +232,7 @@ def serialize_shop(slug: str) -> Dict[str, Any]:
         })
 
     return {
-        "slug": slug,
+        "slug": profile.slug,
         "name": profile.name,
         "driver": profile.driver,
         "booking_url": profile.booking_url,
@@ -200,18 +261,27 @@ def serialize_shop(slug: str) -> Dict[str, Any]:
     }
 
 
-def broadcast_shop_session(slug: str, account_id: str) -> Dict[str, Any]:
+def broadcast_shop_session(
+    slug: str,
+    account_id: str,
+    *,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
     shop_data = serialize_shop(slug)
     acc_obj = next((a for a in shop_data["accounts"] if a["id"] == account_id), None)
     sess_obj = acc_obj["session"] if acc_obj else shop_data["session"]
-    broadcast("session_update", {
-        "slug": slug,
+    payload: Dict[str, Any] = {
+        "slug": shop_data["slug"],
         "account_id": account_id,
+        "account_label": acc_obj["label"] if acc_obj else account_id,
         "session": shop_data["session"],
         "account_session": sess_obj,
         "accounts": shop_data["accounts"],
         "has_any_session": shop_data["has_any_session"],
-    })
+    }
+    if reason:
+        payload["reason"] = reason
+    broadcast("session_update", payload)
     return sess_obj
 
 
@@ -239,23 +309,29 @@ def job_sse_payload(job: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def save_jobs_to_disk() -> None:
-    """Persist non-dry-run jobs atomically so scheduled queues survive restarts."""
+    """Persist non-dry-run jobs atomically, always preserving all active jobs first."""
     try:
         jfile = get_jobs_file()
-        ordered = sorted(
-            (j for j in jobs.values() if not j.get("dry_run")),
+        all_real = [j for j in jobs.values() if not j.get("dry_run")]
+        active = sorted(
+            (j for j in all_real if j.get("status") in ACTIVE_JOB_STATUSES),
             key=lambda j: j.get("created_at", ""),
             reverse=True,
-        )[:MAX_PERSISTED_JOBS]
+        )
+        inactive = sorted(
+            (j for j in all_real if j.get("status") not in ACTIVE_JOB_STATUSES),
+            key=lambda j: j.get("created_at", ""),
+            reverse=True,
+        )
+        rem_slots = max(0, MAX_PERSISTED_JOBS - len(active))
+        ordered = active + inactive[:rem_slots]
+
         serializable = []
         for j in ordered:
             item = dict(j)
             item["logs"] = (item.get("logs") or [])[-100:]
             serializable.append(item)
-        jfile.parent.mkdir(parents=True, exist_ok=True)
-        tmp = jfile.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(serializable, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(jfile)
+        write_json_atomic(jfile, serializable, trailing_newline=False)
     except Exception as e:
         print(f"[WARN] Failed to persist scheduled jobs: {e}", flush=True)
 

@@ -23,13 +23,13 @@ import { SidebarNav } from './components/SidebarNav';
 import { TelegramDialog } from './components/TelegramDialog';
 import { TopHeader } from './components/TopHeader';
 import { Badge, Button, Dialog } from './components/ui';
+import { LiveCountdown, useNow } from './hooks/useNow';
 import { usePraaoSeatMap } from './hooks/usePraaoSeatMap';
 import { useSseSync } from './hooks/useSseSync';
 import { requestBrowserNotificationPermission } from './lib/notify';
 import {
   cn,
   computeShopDateOption,
-  formatCountdown,
   getBangkokDateStr,
 } from './lib/utils';
 import type {
@@ -41,6 +41,30 @@ import type {
 } from './types';
 
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'countdown', 'prewarming', 'waiting_fire', 'shooting']);
+const TERMINAL_JOB_STATUSES = new Set(['success', 'failed', 'cancelled']);
+
+function mergeSyncedJobs(prev: BookingJob[], incoming: BookingJob[]): BookingJob[] {
+  const prevById = new Map(prev.map(j => [j.id, j]));
+  return incoming.map(srvJob => {
+    const local = prevById.get(srvJob.id);
+    if (!local) return srvJob;
+    // Preserve newer live SSE logs or terminal status if HTTP sync raced an in-flight SSE event
+    const keepLocalLogs = local.logs.length > srvJob.logs.length;
+    const localIsTerminalAndServerStale =
+      TERMINAL_JOB_STATUSES.has(local.status) && ACTIVE_JOB_STATUSES.has(srvJob.status);
+    if (localIsTerminalAndServerStale) {
+      return {
+        ...srvJob,
+        status: local.status,
+        result: local.result ?? srvJob.result,
+        error: local.error ?? srvJob.error,
+        finished_at: local.finished_at ?? srvJob.finished_at,
+        logs: keepLocalLogs ? local.logs : srvJob.logs,
+      };
+    }
+    return keepLocalLogs ? { ...srvJob, logs: local.logs } : srvJob;
+  });
+}
 
 export default function App() {
   const [shops, setShops] = useState<ShopInfo[]>([]);
@@ -52,7 +76,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [accountsOpen, setAccountsOpen] = useState(false);
-  const [accountBusyKey, setAccountBusyKey] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
   const [savingConfig, setSavingConfig] = useState(false);
   const [telegramOpen, setTelegramOpen] = useState(false);
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(null);
@@ -60,7 +84,7 @@ export default function App() {
   const [checkingSlug, setCheckingSlug] = useState<string | null>(null);
   const [keepAwakeActive, setKeepAwakeActive] = useState(false);
   const [duplicateConfirmJobs, setDuplicateConfirmJobs] = useState<BookingJob[] | null>(null);
-  const [editingJob, setEditingJob] = useState<BookingJob | null>(null);
+  const [editingJobId, setEditingJobId] = useState<string | null>(null);
   const [savingJobEdit, setSavingJobEdit] = useState(false);
 
   // Booking composer state
@@ -86,16 +110,34 @@ export default function App() {
   const [openingPaymentUrl, setOpeningPaymentUrl] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  // Jobs + History + Toast + Live clock
+  // Jobs + History + Toast
   const [jobs, setJobs] = useState<BookingJob[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [toast, setToast] = useState<{ kind: 'info' | 'error' | 'success'; msg: string } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Coarse 15s clock for date-strip open boundaries & Bangkok midnight rollover (live 1s clocks live in leaf components)
+  const coarseNowMs = useNow(15000);
 
   const toastTimerRef = useRef<number | null>(null);
   const submittingRef = useRef(false);
+  const busyRef = useRef<Set<string>>(new Set());
+  const initialSyncOkRef = useRef(false);
+  const initializedDefaultsRef = useRef(false);
   const lastBkkDayRef = useRef<string>(getBangkokDateStr(Date.now(), 0));
+
+  const acquireBusy = useCallback((key: string): boolean => {
+    if (busyRef.current.has(key)) return false;
+    busyRef.current.add(key);
+    setBusyKeys(new Set(busyRef.current));
+    return true;
+  }, []);
+
+  const releaseBusy = useCallback((key: string) => {
+    if (!busyRef.current.has(key)) return;
+    busyRef.current.delete(key);
+    setBusyKeys(new Set(busyRef.current));
+  }, []);
 
   const showToast = useCallback((msg: string, kind: 'info' | 'error' | 'success' = 'info') => {
     setToast({ kind, msg });
@@ -108,10 +150,24 @@ export default function App() {
     [shops, activeShopSlug]
   );
 
-  // 1-second ICT clock tick
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+  const applyShopDefaults = useCallback((shop: ShopInfo) => {
+    const accounts = shop.accounts || [];
+    const loggedIn = accounts.filter(a => a.session.exists);
+    const defaultAccId = loggedIn.length > 0 ? loggedIn[0].id : 'default';
+    const defaultAcc = accounts.find(a => a.id === defaultAccId);
+    setSelectedAccountIds([defaultAccId]);
+    setPhone(defaultAcc?.default_phone || shop.defaults.phone || '');
+    if (shop.arrival_plans.length > 0) {
+      setArrivalTime(shop.defaults.arrival_time || shop.arrival_plans[0].time);
+    }
+    setManualSeats([]);
+    setStrictSeats(false);
+    setSeatMode('auto');
+    if (shop.dates.length > 0) {
+      const nowSnap = Date.now();
+      const nextSnipe = shop.dates.find(d => nowSnap < new Date(d.fire_at).getTime());
+      setSelectedDate(nextSnipe ? nextSnipe.date : shop.dates[0].date);
+    }
   }, []);
 
   const syncFromServer = useCallback(
@@ -125,16 +181,25 @@ export default function App() {
           api.getPresets().catch(() => ({ presets: [] as BookingPreset[] })),
           api.getHealth().catch(() => null),
         ]);
+        initialSyncOkRef.current = true;
         setShops(shopsRes.shops);
         setRandomNames(shopsRes.random_names);
-        setJobs(jobsRes.jobs);
+        setJobs(prev => mergeSyncedJobs(prev, jobsRes.jobs));
         setHistory(histRes.items);
         setPresets(presetsRes.presets);
         if (tgRes) setTelegramStatus(tgRes);
         if (healthRes) setKeepAwakeActive(Boolean(healthRes.keep_awake_active));
         if (shopsRes.shops.length > 0) {
           const preferred = shopsRes.shops.find(s => s.slug === 'praao') || shopsRes.shops[0];
-          setActiveShopSlug(prev => (shopsRes.shops.some(s => s.slug === prev) ? prev : preferred.slug));
+          setActiveShopSlug(prev => {
+            const nextSlug = shopsRes.shops.some(s => s.slug === prev) ? prev : preferred.slug;
+            if (!initializedDefaultsRef.current) {
+              initializedDefaultsRef.current = true;
+              const targetShop = shopsRes.shops.find(s => s.slug === nextSlug) || preferred;
+              applyShopDefaults(targetShop);
+            }
+            return nextSlug;
+          });
         }
         return true;
       } catch (e) {
@@ -144,7 +209,7 @@ export default function App() {
         return false;
       }
     },
-    [showToast]
+    [showToast, applyShopDefaults]
   );
 
   useEffect(() => {
@@ -152,7 +217,7 @@ export default function App() {
   }, [syncFromServer]);
 
   // Auto-refresh shop date strips across Bangkok midnight
-  const bkkTodayStr = getBangkokDateStr(nowMs, 0);
+  const bkkTodayStr = getBangkokDateStr(coarseNowMs, 0);
   useEffect(() => {
     if (bkkTodayStr !== lastBkkDayRef.current) {
       lastBkkDayRef.current = bkkTodayStr;
@@ -166,25 +231,19 @@ export default function App() {
     }
   }, [bkkTodayStr]);
 
-  // Sync defaults when switching active shop
+  // Reconcile selectedAccountIds whenever activeShop's account list changes (e.g. deleted in another tab)
   useEffect(() => {
     if (!activeShop) return;
-    setPhone(activeShop.defaults.phone || '');
-    const accounts = activeShop.accounts || [];
-    const loggedIn = accounts.filter(a => a.session.exists);
-    setSelectedAccountIds(loggedIn.length > 0 ? [loggedIn[0].id] : ['default']);
-    if (activeShop.arrival_plans.length > 0) {
-      setArrivalTime(activeShop.defaults.arrival_time || activeShop.arrival_plans[0].time);
-    }
-    setManualSeats([]);
-    setStrictSeats(false);
-    setSeatMode('auto');
-    if (activeShop.dates.length > 0) {
-      const nowSnap = Date.now();
-      const nextSnipe = activeShop.dates.find(d => nowSnap < new Date(d.fire_at).getTime());
-      setSelectedDate(nextSnipe ? nextSnipe.date : activeShop.dates[0].date);
-    }
-  }, [activeShop?.slug]);
+    const validIds = new Set((activeShop.accounts || []).map(a => a.id));
+    if (validIds.size === 0) return;
+    setSelectedAccountIds(prev => {
+      const pruned = prev.filter(id => validIds.has(id));
+      if (pruned.length === prev.length && pruned.length > 0) return prev;
+      if (pruned.length > 0) return pruned;
+      const loggedIn = (activeShop.accounts || []).find(a => a.session.exists);
+      return [loggedIn ? loggedIn.id : (activeShop.accounts[0]?.id || 'default')];
+    });
+  }, [activeShop]);
 
   useEffect(() => {
     try {
@@ -196,6 +255,7 @@ export default function App() {
 
   const sseState = useSseSync({
     syncFromServer,
+    initialSyncOkRef,
     showToast,
     setShops,
     setJobs,
@@ -204,13 +264,41 @@ export default function App() {
     setKeepAwakeActive,
   });
 
+  // Pick best selected account for PRAAO seatmap fetch (prefer valid === true, fallback exists === true)
+  const preferredSeatMapAccountId = useMemo(() => {
+    if (!activeShop?.has_seatmap) return undefined;
+    const accs = activeShop.accounts || [];
+    const selectedAccs = selectedAccountIds
+      .map(id => accs.find(a => a.id === id))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
+    const chosen =
+      selectedAccs.find(a => a.session.valid === true) ||
+      selectedAccs.find(a => a.session.exists) ||
+      accs.find(a => a.session.valid === true) ||
+      accs.find(a => a.session.exists);
+    return chosen?.id;
+  }, [activeShop, selectedAccountIds]);
+
   const { seatMap, seatMapLoading, seatMapError, fetchSeatMap } = usePraaoSeatMap(
     activeShop,
     selectedDate,
-    person
+    person,
+    preferredSeatMapAccountId
   );
 
   // Handlers
+  const handleSelectShop = useCallback(
+    (slug: string) => {
+      if (slug !== activeShopSlug) {
+        setActiveShopSlug(slug);
+        const target = shops.find(s => s.slug === slug);
+        if (target) applyShopDefaults(target);
+      }
+      setMobileNavOpen(false);
+    },
+    [activeShopSlug, shops, applyShopDefaults]
+  );
+
   const handleOpenPayment = useCallback(
     async (shopSlug: string, url: string, orderId?: string | null, accountId?: string | null) => {
       setOpeningPaymentUrl(url);
@@ -238,8 +326,9 @@ export default function App() {
   );
 
   const handleCheckSession = async (slug: string, accountId?: string) => {
+    const key = `check:${slug}:${accountId || 'default'}`;
+    if (!acquireBusy(key)) return;
     setCheckingSlug(slug);
-    if (accountId) setAccountBusyKey(`check:${slug}:${accountId}`);
     try {
       const sess = await api.checkSession(slug, accountId);
       showToast(
@@ -249,43 +338,66 @@ export default function App() {
     } catch (e) {
       showToast((e as Error).message, 'error');
     } finally {
-      setCheckingSlug(null);
-      if (accountId) setAccountBusyKey(null);
+      setCheckingSlug(prev => (prev === slug ? null : prev));
+      releaseBusy(key);
     }
   };
 
   const handleStartLogin = async (slug: string, accountId?: string) => {
+    const key = `login:${slug}:${accountId || 'default'}`;
+    if (!acquireBusy(key)) return;
     try {
-      await api.startLogin(slug, accountId);
-      showToast('เปิดหน้าต่าง Chromium แล้ว — Login LINE ให้เสร็จ ระบบจะเซฟอัตโนมัติ', 'info');
+      const res = await api.startLogin(slug, accountId);
+      showToast(
+        res.already_open
+          ? 'หน้าต่าง Login ของบัญชีนี้เปิดอยู่แล้ว — Login LINE ให้เสร็จ ระบบจะเซฟอัตโนมัติ'
+          : 'เปิดหน้าต่าง Chromium แล้ว — Login LINE ให้เสร็จ ระบบจะเซฟอัตโนมัติ',
+        'info'
+      );
     } catch (e) {
       showToast((e as Error).message, 'error');
+    } finally {
+      releaseBusy(key);
     }
   };
 
   const handleSaveLogin = async (slug: string, accountId?: string) => {
+    const key = `login:${slug}:${accountId || 'default'}`;
+    if (!acquireBusy(key)) return;
     try {
       await api.saveLogin(slug, accountId);
     } catch (e) {
       showToast((e as Error).message, 'error');
+    } finally {
+      releaseBusy(key);
     }
   };
 
   const handleCancelLogin = async (slug: string, accountId?: string) => {
+    const key = `login:${slug}:${accountId || 'default'}`;
+    if (!acquireBusy(key)) return;
     try {
       await api.cancelLogin(slug, accountId);
     } catch (e) {
       showToast((e as Error).message, 'error');
+    } finally {
+      releaseBusy(key);
     }
   };
 
-  const handleCreateAccount = async (slug: string, label: string, defaultPhone: string) => {
+  const handleCreateAccount = async (
+    slug: string,
+    label: string,
+    defaultPhone: string
+  ): Promise<boolean> => {
     try {
       const res = await api.createAccount(slug, { label, default_phone: defaultPhone });
       setShops(prev => prev.map(s => (s.slug === slug ? res.shop : s)));
       showToast(`เพิ่มบัญชี "${label}" แล้ว`, 'success');
+      return true;
     } catch (e) {
       showToast((e as Error).message, 'error');
+      return false;
     }
   };
 
@@ -294,17 +406,21 @@ export default function App() {
     accountId: string,
     label: string,
     defaultPhone: string
-  ) => {
+  ): Promise<boolean> => {
     try {
       const res = await api.updateAccount(slug, accountId, { label, default_phone: defaultPhone });
       setShops(prev => prev.map(s => (s.slug === slug ? res.shop : s)));
       showToast(`อัปเดตบัญชี "${label}" แล้ว`, 'success');
+      return true;
     } catch (e) {
       showToast((e as Error).message, 'error');
+      return false;
     }
   };
 
-  const handleDeleteAccount = async (slug: string, accountId: string) => {
+  const handleDeleteAccount = async (slug: string, accountId: string): Promise<boolean> => {
+    const key = `delacc:${slug}:${accountId}`;
+    if (!acquireBusy(key)) return false;
     try {
       const res = await api.deleteAccount(slug, accountId);
       setShops(prev => prev.map(s => (s.slug === slug ? res.shop : s)));
@@ -313,13 +429,18 @@ export default function App() {
         return filtered.length > 0 ? filtered : ['default'];
       });
       showToast('ลบบัญชีแล้ว', 'info');
+      return true;
     } catch (e) {
       showToast((e as Error).message, 'error');
+      return false;
+    } finally {
+      releaseBusy(key);
     }
   };
 
   const handleCheckAllAccounts = async (slug: string) => {
-    setAccountBusyKey(`all:${slug}`);
+    const key = `all:${slug}`;
+    if (!acquireBusy(key)) return;
     try {
       const updated = await api.checkAllSessions(slug);
       setShops(prev => prev.map(s => (s.slug === slug ? updated : s)));
@@ -328,41 +449,74 @@ export default function App() {
     } catch (e) {
       showToast((e as Error).message, 'error');
     } finally {
-      setAccountBusyKey(null);
+      releaseBusy(key);
     }
   };
 
   const toggleAccountSelection = (accountId: string) => {
-    setSelectedAccountIds(prev => {
-      if (prev.includes(accountId)) {
-        if (prev.length === 1) return prev;
-        return prev.filter(id => id !== accountId);
+    const accs = activeShop?.accounts || [];
+    const nextIds = selectedAccountIds.includes(accountId)
+      ? selectedAccountIds.length === 1
+        ? selectedAccountIds
+        : selectedAccountIds.filter(id => id !== accountId)
+      : [...selectedAccountIds, accountId];
+
+    setSelectedAccountIds(nextIds);
+
+    // Keep composer phone synced with per-account default_phone when switching single account
+    if (activeShop && nextIds.length === 1) {
+      const knownDefaults = new Set<string>([
+        '',
+        (activeShop.defaults.phone || '').trim(),
+        ...accs.map(a => (a.default_phone || '').trim()),
+      ]);
+      if (knownDefaults.has(phone.trim())) {
+        const targetAcc = accs.find(a => a.id === nextIds[0]);
+        setPhone(targetAcc?.default_phone || activeShop.defaults.phone || '');
       }
-      return [...prev, accountId];
-    });
+    }
   };
 
   const handleApplyPreset = (preset: BookingPreset) => {
-    if (preset.shop !== activeShopSlug) setActiveShopSlug(preset.shop);
+    const shopObj = shops.find(s => s.slug === preset.shop);
+    if (preset.shop !== activeShopSlug) {
+      setActiveShopSlug(preset.shop);
+      if (shopObj && shopObj.dates.length > 0) {
+        const nowSnap = Date.now();
+        const nextSnipe = shopObj.dates.find(d => nowSnap < new Date(d.fire_at).getTime());
+        setSelectedDate(nextSnipe ? nextSnipe.date : shopObj.dates[0].date);
+      }
+    }
     setGuestName(preset.guest_name || '');
     setPerson(preset.person || 4);
-    if (preset.phone) setPhone(preset.phone);
-    if (preset.arrival_time) setArrivalTime(preset.arrival_time);
+    const validAccs = (preset.account_ids || []).filter(id =>
+      (shopObj?.accounts || []).some(a => a.id === id)
+    );
+    const nextAccs = validAccs.length > 0 ? validAccs : ['default'];
+    setSelectedAccountIds(nextAccs);
+    if (preset.phone) {
+      setPhone(preset.phone);
+    } else if (nextAccs.length === 1 && shopObj) {
+      const singleAcc = shopObj.accounts.find(a => a.id === nextAccs[0]);
+      setPhone(singleAcc?.default_phone || shopObj.defaults.phone || '');
+    } else {
+      setPhone('');
+    }
+    if (preset.arrival_time) {
+      setArrivalTime(preset.arrival_time);
+    } else if (shopObj?.arrival_plans?.length) {
+      setArrivalTime(shopObj.defaults.arrival_time || shopObj.arrival_plans[0].time);
+    }
     setSeatMode(preset.seat_mode === 'manual' && preset.seat_override.length > 0 ? 'manual' : 'auto');
     setManualSeats(preset.seat_override || []);
     setStrictSeats(Boolean(preset.strict_seats));
     setStopSiblingsOnWin(preset.stop_siblings_on_win !== false);
     setAutoOpenPayment(preset.auto_open_payment !== false);
-    const shopObj = shops.find(s => s.slug === preset.shop);
-    const validAccs = (preset.account_ids || []).filter(id =>
-      (shopObj?.accounts || []).some(a => a.id === id)
-    );
-    setSelectedAccountIds(validAccs.length > 0 ? validAccs : ['default']);
     showToast(`โหลด Preset "${preset.name}" แล้ว`, 'success');
   };
 
-  const handleSavePreset = async (name: string) => {
-    if (!activeShop) return;
+  const handleSavePreset = async (name: string): Promise<boolean> => {
+    if (!activeShop) return false;
     try {
       const created = await api.createPreset({
         name,
@@ -380,8 +534,10 @@ export default function App() {
       });
       setPresets(prev => [created, ...prev.filter(p => p.id !== created.id)]);
       showToast(`บันทึก Preset "${name}" แล้ว`, 'success');
+      return true;
     } catch (e) {
       showToast((e as Error).message, 'error');
+      return false;
     }
   };
 
@@ -412,7 +568,7 @@ export default function App() {
     setSavingJobEdit(true);
     try {
       await api.editJob(jobId, patch);
-      setEditingJob(null);
+      setEditingJobId(null);
       showToast(`แก้ไขคิวจอง #${jobId} และตั้งเวลาใหม่แล้ว`, 'success');
     } catch (e) {
       showToast((e as Error).message, 'error');
@@ -422,24 +578,67 @@ export default function App() {
   };
 
   const handleRetryJob = async (jobId: string) => {
+    const key = `retry:${jobId}`;
+    if (!acquireBusy(key)) return;
     try {
       const created = await api.retryJob(jobId);
       setSelectedJobId(created.id);
       showToast(`ยิงซ้ำคิว #${created.id} เรียบร้อย`, 'success');
     } catch (e) {
       showToast((e as Error).message, 'error');
+    } finally {
+      releaseBusy(key);
+    }
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    const key = `cancel:${jobId}`;
+    if (!acquireBusy(key)) return;
+    try {
+      const res = await api.cancelJob(jobId);
+      if (res.cancelled) {
+        showToast('ยกเลิกงานจองเรียบร้อยแล้ว', 'info');
+      } else {
+        showToast(`งานนี้สิ้นสุดแล้ว (${res.status || 'เสร็จสิ้น'})`, 'info');
+      }
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    } finally {
+      releaseBusy(key);
+    }
+  };
+
+  const handleDeleteJob = async (jobId: string) => {
+    const key = `delete:${jobId}`;
+    if (!acquireBusy(key)) return;
+    try {
+      await api.deleteJob(jobId);
+    } catch (e) {
+      showToast((e as Error).message, 'error');
+    } finally {
+      releaseBusy(key);
     }
   };
 
   const handleCloneJob = (job: BookingJob) => {
+    const targetShop = shops.find(s => s.slug === job.shop);
     setActiveView('book');
     setActiveShopSlug(job.shop);
     setSelectedDate(job.target_date);
     setGuestName(job.name);
     setPerson(job.person);
     setPhone(job.phone);
-    if (job.account_id) setSelectedAccountIds([job.account_id]);
-    if (job.options?.arrival_time) setArrivalTime(job.options.arrival_time);
+    if (job.account_id && (!targetShop || targetShop.accounts.some(a => a.id === job.account_id))) {
+      setSelectedAccountIds([job.account_id]);
+    } else if (targetShop) {
+      const logged = targetShop.accounts.find(a => a.session.exists);
+      setSelectedAccountIds([logged ? logged.id : 'default']);
+    }
+    if (job.options?.arrival_time) {
+      setArrivalTime(job.options.arrival_time);
+    } else if (targetShop?.arrival_plans?.length) {
+      setArrivalTime(targetShop.defaults.arrival_time || targetShop.arrival_plans[0].time);
+    }
     if (job.options?.seat_override?.length) {
       setSeatMode('manual');
       setManualSeats(job.options.seat_override);
@@ -454,17 +653,40 @@ export default function App() {
   };
 
   const handleRebookHistory = (it: HistoryItem) => {
-    setActiveShopSlug(it.shop || 'ratchhour');
+    const targetSlug = it.shop || 'ratchhour';
+    const targetShop = shops.find(s => s.slug === targetSlug);
+    setActiveShopSlug(targetSlug);
     setActiveView('book');
     setGuestName(it.name || '');
     setPerson(it.person || 4);
-    if (it.account_id) setSelectedAccountIds([it.account_id]);
+
+    let chosenAccId = 'default';
+    if (it.account_id && (!targetShop || targetShop.accounts.some(a => a.id === it.account_id))) {
+      chosenAccId = it.account_id;
+    } else if (targetShop) {
+      chosenAccId = targetShop.accounts.find(a => a.session.exists)?.id || 'default';
+    }
+    setSelectedAccountIds([chosenAccId]);
+    if (targetShop) {
+      const accObj = targetShop.accounts.find(a => a.id === chosenAccId);
+      setPhone(accObj?.default_phone || targetShop.defaults.phone || '');
+      if (targetShop.arrival_plans.length > 0) {
+        setArrivalTime(targetShop.defaults.arrival_time || targetShop.arrival_plans[0].time);
+      }
+      if (targetShop.dates.length > 0) {
+        const nowSnap = Date.now();
+        const nextSnipe = targetShop.dates.find(d => nowSnap < new Date(d.fire_at).getTime());
+        setSelectedDate(nextSnipe ? nextSnipe.date : targetShop.dates[0].date);
+      }
+    }
     if (it.seats?.length) {
       setSeatMode('manual');
       setManualSeats(it.seats);
+      setStrictSeats(false);
     } else {
       setSeatMode('auto');
       setManualSeats([]);
+      setStrictSeats(false);
     }
     setMobileBookTab('compose');
     showToast(`โหลดค่าจากประวัติ (${it.name} · ${it.person} คน) แล้ว — เลือกวันแล้วกดจองได้เลย`, 'info');
@@ -508,14 +730,46 @@ export default function App() {
       showToast('กรุณา Login LINE สำหรับบัญชีที่เลือกก่อนเริ่มจอง', 'error');
       return;
     }
-    if (!phone.trim() && effectiveAccountIds.length === 1) {
-      showToast('กรุณาระบุเบอร์โทรศัพท์ก่อนเริ่มจอง', 'error');
-      return;
+
+    if (effectiveAccountIds.length === 1) {
+      const singleAcc = shopAccounts.find(a => a.id === effectiveAccountIds[0]);
+      const effectivePhone =
+        phone.trim() ||
+        (singleAcc?.default_phone || '').trim() ||
+        (activeShop.defaults.phone || '').trim();
+      if (!effectivePhone) {
+        showToast('กรุณาระบุเบอร์โทรศัพท์ก่อนเริ่มจอง', 'error');
+        return;
+      }
     }
-    if (activeShop.has_seatmap && seatMode === 'manual' && manualSeats.length === 0) {
-      showToast('โหมดจิ้มเลือกเอง: กรุณาคลิกเลือกโต๊ะบนแผนผังอย่างน้อย 1 โต๊ะ', 'error');
-      return;
+
+    if (activeShop.has_seatmap && seatMode === 'manual') {
+      if (manualSeats.length === 0) {
+        showToast('โหมดจิ้มเลือกเอง: กรุณาคลิกเลือกโต๊ะบนแผนผังอย่างน้อย 1 โต๊ะ', 'error');
+        return;
+      }
+      if (seatMap) {
+        if (manualSeats.length > seatMap.max_tables) {
+          showToast(
+            `วันดังกล่าวจองได้สูงสุด ${seatMap.max_tables} โต๊ะ/ครั้ง (เลือกไว้ ${manualSeats.length} โต๊ะ)`,
+            'error'
+          );
+          return;
+        }
+        const unavailable = manualSeats.filter(nm => {
+          const s = seatMap.seats.find(x => x.name === nm);
+          return !s || !s.available;
+        });
+        if (unavailable.length > 0) {
+          showToast(
+            `โต๊ะ ${unavailable.join(', ')} ถูกจองแล้วหรือไม่ว่าง — กรุณาเอาออกหรือเลือกโต๊ะใหม่`,
+            'error'
+          );
+          return;
+        }
+      }
     }
+
     if (!dryRun && !bypassDuplicateCheck) {
       const dupes = jobs.filter(
         j =>
@@ -540,7 +794,7 @@ export default function App() {
           account_ids: effectiveAccountIds,
           name: guestName,
           person,
-          phone,
+          phone: phone.trim(),
           target_date: selectedDate,
           dry_run: dryRun,
           arrival_time: activeShop.arrival_plans.length > 0 ? arrivalTime : undefined,
@@ -563,7 +817,7 @@ export default function App() {
           account_id: effectiveAccountIds[0],
           name: guestName,
           person,
-          phone,
+          phone: phone.trim(),
           target_date: selectedDate,
           dry_run: dryRun,
           arrival_time: activeShop.arrival_plans.length > 0 ? arrivalTime : undefined,
@@ -593,21 +847,26 @@ export default function App() {
     [jobs]
   );
 
+  const liveEditingJob = useMemo(
+    () => (editingJobId ? jobs.find(j => j.id === editingJobId) ?? null : null),
+    [jobs, editingJobId]
+  );
+
   const liveShopDates = useMemo(() => {
     if (!activeShop) return [];
     return activeShop.dates.map(d => ({
       ...d,
-      already_open: nowMs >= new Date(d.fire_at).getTime(),
+      already_open: coarseNowMs >= new Date(d.fire_at).getTime(),
     }));
-  }, [activeShop, nowMs]);
+  }, [activeShop, coarseNowMs]);
 
   const selectedDateObj = useMemo(() => {
     if (!activeShop || !selectedDate) return null;
     return (
       liveShopDates.find(d => d.date === selectedDate) ||
-      computeShopDateOption(selectedDate, activeShop, nowMs)
+      computeShopDateOption(selectedDate, activeShop, coarseNowMs)
     );
-  }, [activeShop, selectedDate, liveShopDates, nowMs]);
+  }, [activeShop, selectedDate, liveShopDates, coarseNowMs]);
 
   const summarySeatsLabel = useMemo(() => {
     if (!activeShop?.has_seatmap) return null;
@@ -625,18 +884,46 @@ export default function App() {
     [presets, activeShop]
   );
 
+  const selectedAccountIssue = useMemo(() => {
+    if (!activeShop) return null;
+    const accs = activeShop.accounts || [];
+    const chosen = selectedAccountIds
+      .map(id => accs.find(a => a.id === id))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
+    if (chosen.length === 0) {
+      if (!activeShop.session.exists || activeShop.session.valid === false) {
+        return {
+          accountId: 'default',
+          accountLabel: 'บัญชีหลัก',
+          session: activeShop.session,
+        };
+      }
+      return null;
+    }
+    const problem = chosen.find(a => !a.session.exists || a.session.valid === false);
+    if (!problem) return null;
+    return {
+      accountId: problem.id,
+      accountLabel: problem.label,
+      session: problem.session,
+    };
+  }, [activeShop, selectedAccountIds]);
+
   const canSubmitWithAccounts = useMemo(() => {
     if (!activeShop) return false;
     const accs = activeShop.accounts || [];
     if (accs.length === 0) return activeShop.session.exists;
-    return selectedAccountIds.some(id => accs.find(a => a.id === id)?.session.exists);
+    const chosen = selectedAccountIds
+      .map(id => accs.find(a => a.id === id))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
+    return chosen.length > 0 && chosen.every(a => a.session.exists);
   }, [activeShop, selectedAccountIds]);
 
   const isCustomDate = Boolean(
     activeShop && selectedDate && !activeShop.dates.some(d => d.date === selectedDate)
   );
-  const minCalendarDate = getBangkokDateStr(nowMs, 0);
-  const maxCalendarDate = getBangkokDateStr(nowMs, 90);
+  const minCalendarDate = getBangkokDateStr(coarseNowMs, 0);
+  const maxCalendarDate = getBangkokDateStr(coarseNowMs, 90);
   const openTimeStr = activeShop
     ? `${String(activeShop.timing.open_hour).padStart(2, '0')}:${String(activeShop.timing.open_minute).padStart(2, '0')}`
     : '';
@@ -648,10 +935,7 @@ export default function App() {
     historyCount: history.length,
     activeJobsCount,
     checkingSlug,
-    onSelectShop: (slug: string) => {
-      setActiveShopSlug(slug);
-      setMobileNavOpen(false);
-    },
+    onSelectShop: handleSelectShop,
     onSelectView: (v: 'book' | 'history') => {
       setActiveView(v);
       setMobileNavOpen(false);
@@ -703,7 +987,6 @@ export default function App() {
           keepAwakeActive={keepAwakeActive}
           telegramStatus={telegramStatus}
           sseState={sseState}
-          nowMs={nowMs}
           selectedDateObj={selectedDateObj}
           submitting={submitting}
           canSubmit={canSubmitWithAccounts}
@@ -719,31 +1002,44 @@ export default function App() {
           onCreateJob={dryRun => handleCreateJob(dryRun)}
         />
 
-        {/* Session Banner if default session missing/expired */}
-        {activeView === 'book' && activeShop && (!activeShop.session.exists || activeShop.session.valid === false) && (
+        {/* Session Banner for any selected account missing/expired */}
+        {activeView === 'book' && activeShop && selectedAccountIssue && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs">
             <div className="flex items-center gap-2 text-amber-200">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span>
-                {activeShop.session.login_active
-                  ? `กำลังเปิดหน้าต่าง Login ของ ${activeShop.name} — Login LINE ให้เสร็จ ระบบจะเซฟให้อัตโนมัติ`
-                  : `ร้าน ${activeShop.name} ยังไม่ได้ Login LINE (หรือ Session หมดอายุ) — Login ก่อนเริ่มจอง`}
+                {selectedAccountIssue.session.login_active
+                  ? `กำลังเปิดหน้าต่าง Login ของ ${activeShop.name} (${selectedAccountIssue.accountLabel}) — Login LINE ให้เสร็จ ระบบจะเซฟให้อัตโนมัติ`
+                  : `บัญชี "${selectedAccountIssue.accountLabel}" ของร้าน ${activeShop.name} ${!selectedAccountIssue.session.exists ? 'ยังไม่ได้ Login LINE' : 'Session หมดอายุ'} — Login ก่อนเริ่มจอง`}
               </span>
             </div>
-            {activeShop.session.login_active ? (
+            {selectedAccountIssue.session.login_active ? (
               <div className="flex items-center gap-1.5">
-                <Button size="xs" onClick={() => handleSaveLogin(activeShop.slug)}>
+                <Button
+                  size="xs"
+                  disabled={busyKeys.has(`login:${activeShop.slug}:${selectedAccountIssue.accountId}`)}
+                  onClick={() => handleSaveLogin(activeShop.slug, selectedAccountIssue.accountId)}
+                >
                   <Save className="h-3 w-3" />
                   บันทึก Session ทันที
                 </Button>
-                <Button variant="outline" size="xs" onClick={() => handleCancelLogin(activeShop.slug)}>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={busyKeys.has(`login:${activeShop.slug}:${selectedAccountIssue.accountId}`)}
+                  onClick={() => handleCancelLogin(activeShop.slug, selectedAccountIssue.accountId)}
+                >
                   ยกเลิก
                 </Button>
               </div>
             ) : (
-              <Button size="xs" onClick={() => handleStartLogin(activeShop.slug)}>
+              <Button
+                size="xs"
+                disabled={busyKeys.has(`login:${activeShop.slug}:${selectedAccountIssue.accountId}`)}
+                onClick={() => handleStartLogin(activeShop.slug, selectedAccountIssue.accountId)}
+              >
                 <LogIn className="h-3 w-3" />
-                Login LINE ({activeShop.name})
+                Login LINE ({selectedAccountIssue.accountLabel})
               </Button>
             )}
           </div>
@@ -837,7 +1133,6 @@ export default function App() {
                   minCalendarDate={minCalendarDate}
                   maxCalendarDate={maxCalendarDate}
                   openTimeStr={openTimeStr}
-                  nowMs={nowMs}
                   guestName={guestName}
                   randomNames={randomNames}
                   phone={phone}
@@ -884,28 +1179,15 @@ export default function App() {
                 <JobQueuePanel
                   jobs={jobs}
                   selectedJobId={selectedJobId}
-                  nowMs={nowMs}
+                  busyKeys={busyKeys}
                   openingPaymentUrl={openingPaymentUrl}
                   onSelectJob={setSelectedJobId}
-                  onEditJob={setEditingJob}
+                  onEditJob={job => setEditingJobId(job.id)}
                   onRetryJob={handleRetryJob}
                   onCloneJob={handleCloneJob}
                   onOpenPayment={handleOpenPayment}
-                  onCancelJob={async id => {
-                    try {
-                      await api.cancelJob(id);
-                      showToast('ส่งคำสั่งยกเลิกงานแล้ว', 'info');
-                    } catch (e) {
-                      showToast((e as Error).message, 'error');
-                    }
-                  }}
-                  onDeleteJob={async id => {
-                    try {
-                      await api.deleteJob(id);
-                    } catch (e) {
-                      showToast((e as Error).message, 'error');
-                    }
-                  }}
+                  onCancelJob={handleCancelJob}
+                  onDeleteJob={handleDeleteJob}
                 />
               </div>
             </div>
@@ -937,7 +1219,7 @@ export default function App() {
                 )}
                 {!selectedDateObj.already_open && (
                   <Badge variant="default" className="hidden font-mono md:inline-flex">
-                    อีก {formatCountdown(selectedDateObj.fire_at, nowMs)}
+                    <LiveCountdown fireAt={selectedDateObj.fire_at} prefix="อีก " />
                   </Badge>
                 )}
               </div>
@@ -978,7 +1260,7 @@ export default function App() {
       <AccountManagerDialog
         open={accountsOpen}
         shop={activeShop}
-        busyKey={accountBusyKey}
+        busyKeys={busyKeys}
         onClose={() => setAccountsOpen(false)}
         onCreateAccount={handleCreateAccount}
         onUpdateAccount={handleUpdateAccount}
@@ -991,11 +1273,11 @@ export default function App() {
       />
 
       <JobEditDialog
-        open={Boolean(editingJob)}
-        job={editingJob}
-        shop={editingJob ? shops.find(s => s.slug === editingJob.shop) || activeShop : activeShop}
+        open={Boolean(editingJobId)}
+        job={liveEditingJob}
+        shop={liveEditingJob ? shops.find(s => s.slug === liveEditingJob.shop) || activeShop : activeShop}
         saving={savingJobEdit}
-        onClose={() => setEditingJob(null)}
+        onClose={() => setEditingJobId(null)}
         onSave={handleSaveJobEdit}
       />
 
@@ -1010,8 +1292,10 @@ export default function App() {
             const st = await api.saveTelegramConfig(patch);
             setTelegramStatus(st);
             showToast('บันทึกการตั้งค่า Telegram แล้ว', 'success');
+            return true;
           } catch (e) {
             showToast(`บันทึก Telegram ไม่สำเร็จ: ${(e as Error).message}`, 'error');
+            return false;
           } finally {
             setTelegramBusy(false);
           }
@@ -1022,8 +1306,10 @@ export default function App() {
             const res = await api.detectTelegramChatId();
             if (res.status) setTelegramStatus(res.status);
             showToast(res.message, res.found ? 'success' : 'info');
+            return res.found && res.chat_id ? res.chat_id : null;
           } catch (e) {
             showToast((e as Error).message, 'error');
+            return null;
           } finally {
             setTelegramBusy(false);
           }

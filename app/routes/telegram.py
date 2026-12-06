@@ -16,12 +16,15 @@ async def api_telegram_status():
 
 @router.post("/api/telegram/config")
 async def api_telegram_config(body: TelegramConfigPatch):
-    return await asyncio.to_thread(
-        telegram_notify.save_config,
-        bot_token=body.bot_token,
-        chat_id=body.chat_id,
-        enabled=body.enabled,
-    )
+    try:
+        return await asyncio.to_thread(
+            telegram_notify.save_config,
+            bot_token=body.bot_token,
+            chat_id=body.chat_id,
+            enabled=body.enabled,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @router.post("/api/telegram/detect")

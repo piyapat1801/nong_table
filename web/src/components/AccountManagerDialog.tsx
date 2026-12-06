@@ -17,11 +17,11 @@ import { Badge, Button, Dialog, Input } from './ui';
 export interface AccountManagerDialogProps {
   open: boolean;
   shop: ShopInfo | null;
-  busyKey: string | null;
+  busyKeys: Set<string>;
   onClose: () => void;
-  onCreateAccount: (slug: string, label: string, defaultPhone: string) => Promise<void>;
-  onUpdateAccount: (slug: string, accountId: string, label: string, defaultPhone: string) => Promise<void>;
-  onDeleteAccount: (slug: string, accountId: string) => Promise<void>;
+  onCreateAccount: (slug: string, label: string, defaultPhone: string) => Promise<boolean>;
+  onUpdateAccount: (slug: string, accountId: string, label: string, defaultPhone: string) => Promise<boolean>;
+  onDeleteAccount: (slug: string, accountId: string) => Promise<boolean>;
   onCheckAccount: (slug: string, accountId: string) => Promise<void>;
   onCheckAll: (slug: string) => Promise<void>;
   onStartLogin: (slug: string, accountId: string) => Promise<void>;
@@ -47,7 +47,7 @@ function accountStatusText(acc: ShopAccount): string {
 export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
   open,
   shop,
-  busyKey,
+  busyKeys,
   onClose,
   onCreateAccount,
   onUpdateAccount,
@@ -65,6 +65,7 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editPhone, setEditPhone] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   if (!shop) return null;
@@ -76,9 +77,11 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
     if (!newLabel.trim()) return;
     setAdding(true);
     try {
-      await onCreateAccount(shop.slug, newLabel.trim(), newPhone.trim());
-      setNewLabel('');
-      setNewPhone('');
+      const ok = await onCreateAccount(shop.slug, newLabel.trim(), newPhone.trim());
+      if (ok) {
+        setNewLabel('');
+        setNewPhone('');
+      }
     } finally {
       setAdding(false);
     }
@@ -92,9 +95,16 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
   };
 
   const commitEdit = async (accId: string) => {
-    if (!editLabel.trim()) return;
-    await onUpdateAccount(shop.slug, accId, editLabel.trim(), editPhone.trim());
-    setEditingId(null);
+    if (!editLabel.trim() || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const ok = await onUpdateAccount(shop.slug, accId, editLabel.trim(), editPhone.trim());
+      if (ok) {
+        setEditingId(null);
+      }
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   return (
@@ -113,11 +123,11 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
           <Button
             variant="outline"
             size="xs"
-            disabled={busyKey === `all:${shop.slug}`}
+            disabled={busyKeys.has(`all:${shop.slug}`)}
             onClick={() => onCheckAll(shop.slug)}
           >
             <RefreshCw
-              className={cn('h-3 w-3', busyKey === `all:${shop.slug}` && 'animate-spin')}
+              className={cn('h-3 w-3', busyKeys.has(`all:${shop.slug}`) && 'animate-spin')}
             />
             <span>เช็คทุกบัญชี</span>
           </Button>
@@ -127,7 +137,9 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
         <div className="max-h-72 space-y-2 overflow-y-auto pr-0.5">
           {accounts.map(acc => {
             const isEditing = editingId === acc.id;
-            const isChecking = busyKey === `check:${shop.slug}:${acc.id}`;
+            const isChecking = busyKeys.has(`check:${shop.slug}:${acc.id}`);
+            const isLoginBusy = busyKeys.has(`login:${shop.slug}:${acc.id}`);
+            const isDeletingBusy = busyKeys.has(`delacc:${shop.slug}:${acc.id}`);
             const isDeleting = confirmDeleteId === acc.id;
 
             return (
@@ -162,12 +174,12 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
                       </div>
                     </div>
                     <div className="flex justify-end gap-1.5">
-                      <Button variant="outline" size="xs" onClick={() => setEditingId(null)}>
+                      <Button variant="outline" size="xs" onClick={() => setEditingId(null)} disabled={savingEdit}>
                         ยกเลิก
                       </Button>
-                      <Button size="xs" onClick={() => commitEdit(acc.id)} disabled={!editLabel.trim()}>
+                      <Button size="xs" onClick={() => commitEdit(acc.id)} disabled={savingEdit || !editLabel.trim()}>
                         <Check className="h-3 w-3" />
-                        <span>บันทึก</span>
+                        <span>{savingEdit ? 'กำลังบันทึก...' : 'บันทึก'}</span>
                       </Button>
                     </div>
                   </div>
@@ -228,14 +240,15 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
                           <Button
                             variant="destructive"
                             size="xs"
+                            disabled={isDeletingBusy}
                             onClick={async () => {
-                              await onDeleteAccount(shop.slug, acc.id);
-                              setConfirmDeleteId(null);
+                              const ok = await onDeleteAccount(shop.slug, acc.id);
+                              if (ok) setConfirmDeleteId(null);
                             }}
                           >
-                            ยืนยันลบ
+                            {isDeletingBusy ? 'กำลังลบ...' : 'ยืนยันลบ'}
                           </Button>
-                          <Button variant="outline" size="xs" onClick={() => setConfirmDeleteId(null)}>
+                          <Button variant="outline" size="xs" disabled={isDeletingBusy} onClick={() => setConfirmDeleteId(null)}>
                             ยกเลิก
                           </Button>
                         </div>
@@ -244,13 +257,14 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
                       <div className="flex flex-wrap items-center gap-1.5">
                         {acc.session.login_active ? (
                           <>
-                            <Button size="xs" onClick={() => onSaveLogin(shop.slug, acc.id)}>
+                            <Button size="xs" disabled={isLoginBusy} onClick={() => onSaveLogin(shop.slug, acc.id)}>
                               <Save className="h-3 w-3" />
                               <span>บันทึก Session</span>
                             </Button>
                             <Button
                               variant="outline"
                               size="xs"
+                              disabled={isLoginBusy}
                               onClick={() => onCancelLogin(shop.slug, acc.id)}
                             >
                               <X className="h-3 w-3" />
@@ -262,6 +276,7 @@ export const AccountManagerDialog: React.FC<AccountManagerDialogProps> = ({
                             <Button
                               variant={acc.session.valid === true ? 'outline' : 'default'}
                               size="xs"
+                              disabled={isLoginBusy}
                               onClick={() => onStartLogin(shop.slug, acc.id)}
                             >
                               <LogIn className="h-3 w-3" />

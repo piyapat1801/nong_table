@@ -13,6 +13,7 @@ import random
 import sys
 from datetime import date, datetime, timedelta
 
+from engine import accounts as account_store
 from engine.profile import load_profile, TZ_THAI
 from engine.logger import get_logger
 from engine.session import get_session_file, check_session, renew_session
@@ -48,24 +49,34 @@ async def main():
     ap.add_argument("--dry-run", action="store_true", help="ทดสอบ pipeline ไม่จองจริง")
     args = ap.parse_args()
 
-    profile = load_profile(args.shop)
-    logger  = get_logger(args.shop)
+    try:
+        profile = load_profile(args.shop)
+        acc_id = account_store.normalize_account_id(args.account)
+    except (FileNotFoundError, ValueError) as e:
+        raise SystemExit(str(e))
+
+    acc_meta = account_store.get_account(profile.slug, acc_id)
+    if acc_meta is None:
+        avail_accs = ", ".join(a["id"] for a in account_store.list_accounts(profile.slug))
+        raise SystemExit(f"❌ ไม่พบบัญชี '{acc_id}' ในร้าน {profile.name} — ที่มีอยู่: {avail_accs}")
+    acc_label = acc_meta["label"]
+    logger  = get_logger(profile.slug)
 
     logger.info("=" * 50)
     logger.info("   ⚡ %s — Fast Book%s", profile.name, "  [DRY RUN]" if args.dry_run else "")
     logger.info("=" * 50)
 
     # ── ตรวจ session + login ก่อนกรอกข้อมูล ───────────────────────────────────
-    sess_path = get_session_file(profile, args.account)
-    print(f"\n  🔍 ตรวจ session ({sess_path.parent.name}/{sess_path.name})...", end=" ", flush=True)
-    if not await check_session(profile, logger, account_id=args.account):
+    sess_path = get_session_file(profile, acc_id)
+    print(f"\n  🔍 ตรวจ session ({sess_path.parent.name}/{sess_path.name} · {acc_label})...", end=" ", flush=True)
+    if not await check_session(profile, logger, account_id=acc_id):
         print("❌  ยังไม่ได้ login หรือ session หมดอายุ")
         if input("  login ด้วย LINE ตอนนี้เลยไหม? (y/n): ").strip().lower() not in ("y", "yes"):
             logger.info("  ยกเลิก")
             sys.exit(0)
-        await renew_session(profile, logger, account_id=args.account)
+        await renew_session(profile, logger, account_id=acc_id)
         print("\n  🔍 ตรวจ session ใหม่...", end=" ", flush=True)
-        if not await check_session(profile, logger, account_id=args.account):
+        if not await check_session(profile, logger, account_id=acc_id):
             print("❌")
             logger.error("  Login ไม่สำเร็จ")
             sys.exit(1)
@@ -110,13 +121,16 @@ async def main():
             strict_in = input("  เอาเฉพาะโต๊ะที่ระบุเท่านั้นไหม? (y = หยุดถ้าโดนชิง / Enter = ไหลไปหน้าเวทีอัตโนมัติ): ").strip().lower()
             options["strict_seats"] = strict_in in ("y", "yes")
 
-    phone   = profile.defaults.get("phone", "")
+    phone   = account_store.resolve_phone(profile, acc_meta)
+    if not phone:
+        phone = ask("เบอร์โทรศัพท์", lambda v: len(v) >= 9, "กรุณาระบุเบอร์โทรศัพท์")
     fire_at = profile.fire_at(selected)
     already_open = datetime.now(TZ_THAI) >= fire_at
     prewarm_at   = fire_at - timedelta(seconds=profile.prewarm_secs)
 
     rand_tag = " (สุ่ม)" if not name_in or len(name_in) < 2 else ""
-    logger.info("\n  ชื่อ    : %s%s", name, rand_tag)
+    logger.info("\n  บัญชี   : %s (%s)", acc_label, acc_id)
+    logger.info("  ชื่อ    : %s%s", name, rand_tag)
     logger.info("  เบอร์   : %s", phone)
     logger.info("  คน     : %s", seats)
     logger.info("  วันที่  : %s", thai_date(selected))
@@ -138,11 +152,14 @@ async def main():
         logger.info("  ยกเลิก")
         return
 
-    driver = get_driver(profile.driver, profile, logger)
+    try:
+        driver = get_driver(profile.driver, profile, logger)
+    except ValueError as e:
+        raise SystemExit(str(e))
     await booking.run(profile, driver, logger,
                       name=name, person=seats, phone=phone,
                       target_date=selected, dry_run=args.dry_run, options=options,
-                      account_id=args.account)
+                      account_id=acc_id, account_label=acc_label)
 
 
 if __name__ == "__main__":

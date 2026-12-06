@@ -6,7 +6,7 @@ import { Button, Input } from './ui';
 export interface PresetBarProps {
   presets: BookingPreset[];
   onApply: (preset: BookingPreset) => void;
-  onSaveCurrent: (name: string) => Promise<void>;
+  onSaveCurrent: (name: string) => Promise<boolean>;
   onDelete: (presetId: string) => Promise<void>;
 }
 
@@ -25,9 +25,11 @@ export const PresetBar: React.FC<PresetBarProps> = ({
     if (!name.trim()) return;
     setSaving(true);
     try {
-      await onSaveCurrent(name.trim());
-      setName('');
-      setCreating(false);
+      const ok = await onSaveCurrent(name.trim());
+      if (ok) {
+        setName('');
+        setCreating(false);
+      }
     } finally {
       setSaving(false);
     }

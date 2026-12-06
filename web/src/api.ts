@@ -9,6 +9,34 @@ import type {
   TelegramStatus,
 } from './types';
 
+function formatErrorDetail(data: unknown, status: number): string {
+  if (!data || typeof data !== 'object' || !('detail' in data)) {
+    return `HTTP ${status}`;
+  }
+  const detail = (data as { detail: unknown }).detail;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map(item => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object' && 'msg' in item) {
+          const loc = Array.isArray((item as { loc?: unknown[] }).loc)
+            ? (item as { loc: unknown[] }).loc.filter(x => x !== 'body').join('.')
+            : '';
+          const msg = String((item as { msg: unknown }).msg);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return JSON.stringify(item);
+      })
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join(' · ') : `HTTP ${status}`;
+  }
+  if (detail && typeof detail === 'object') {
+    return JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
@@ -22,11 +50,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     data = text;
   }
   if (!res.ok) {
-    const detail =
-      data && typeof data === 'object' && 'detail' in data
-        ? String((data as { detail: unknown }).detail)
-        : `HTTP ${res.status}`;
-    throw new Error(detail);
+    throw new Error(formatErrorDetail(data, res.status));
   }
   return data as T;
 }
@@ -59,7 +83,7 @@ export const api = {
       { method: 'DELETE' }
     ),
   startLogin: (slug: string, accountId?: string) =>
-    req<{ started: boolean }>(
+    req<{ started: boolean; already_open?: boolean; url?: string; account_id?: string }>(
       accountId
         ? `/api/shops/${encodeURIComponent(slug)}/accounts/${encodeURIComponent(accountId)}/login/start`
         : `/api/shops/${encodeURIComponent(slug)}/login/start`,
@@ -97,11 +121,21 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  getPraaoSeatMap: (date: string, person: number, refresh = false, signal?: AbortSignal) =>
-    req<SeatMapResponse>(
-      `/api/shops/praao/seatmap?date=${encodeURIComponent(date)}&person=${person}&refresh=${refresh ? 1 : 0}`,
-      { signal }
-    ),
+  getPraaoSeatMap: (
+    date: string,
+    person: number,
+    refresh = false,
+    signal?: AbortSignal,
+    accountId?: string
+  ) => {
+    const params = new URLSearchParams({
+      date,
+      person: String(person),
+      refresh: refresh ? '1' : '0',
+    });
+    if (accountId) params.set('account_id', accountId);
+    return req<SeatMapResponse>(`/api/shops/praao/seatmap?${params.toString()}`, { signal });
+  },
   getJobs: () => req<{ jobs: BookingJob[] }>('/api/jobs'),
   createJob: (payload: {
     shop: string;
@@ -152,7 +186,7 @@ export const api = {
   retryJob: (jobId: string) =>
     req<BookingJob>(`/api/jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' }),
   cancelJob: (jobId: string) =>
-    req<{ cancelled: boolean }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
+    req<{ cancelled: boolean; status?: string }>(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
   deleteJob: (jobId: string) =>
     req<{ deleted: boolean }>(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }),
   getPresets: (shop?: string) =>

@@ -19,13 +19,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { BookingJob, JobStatus } from '@/types';
-import { cn, copyToClipboard, formatBangkokDateTime, formatCountdown } from '@/lib/utils';
+import { LiveCountdown } from '@/hooks/useNow';
+import { cn, copyToClipboard, formatBangkokDateTime } from '@/lib/utils';
 import { Badge, Button } from './ui';
 
 export interface JobQueuePanelProps {
   jobs: BookingJob[];
   selectedJobId: string | null;
-  nowMs: number;
+  busyKeys: Set<string>;
   openingPaymentUrl: string | null;
   onSelectJob: (id: string) => void;
   onEditJob: (job: BookingJob) => void;
@@ -91,7 +92,7 @@ function statusBadge(job: BookingJob) {
 export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
   jobs,
   selectedJobId,
-  nowMs,
+  busyKeys,
   openingPaymentUrl,
   onSelectJob,
   onEditJob,
@@ -121,12 +122,12 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
     return () => window.cancelAnimationFrame(id);
   }, [selectedJob?.id, scrollToBottom]);
 
-  // Smart auto-scroll: only scroll if user hasn't scrolled up to read older logs
+  // Smart auto-scroll: track `logs` array reference so scrolling keeps working even after 250-line cap
   useEffect(() => {
     if (pinnedToBottom) {
       scrollToBottom(false);
     }
-  }, [selectedJob?.logs.length, pinnedToBottom, scrollToBottom]);
+  }, [selectedJob?.logs, pinnedToBottom, scrollToBottom]);
 
   const handleLogScroll = () => {
     const el = logBoxRef.current;
@@ -256,7 +257,7 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                     <div className="flex shrink-0 items-center gap-1">
                       {showCountdown && (
                         <div className="rounded border border-border bg-background px-2 py-1 text-right font-mono text-xs font-semibold tabular-nums text-blue-400">
-                          {formatCountdown(job.fire_at, nowMs)}
+                          <LiveCountdown fireAt={job.fire_at} />
                         </div>
                       )}
                       {isActive ? (
@@ -266,6 +267,7 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                               variant="ghost"
                               size="icon"
                               className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                              disabled={busyKeys.has(`cancel:${job.id}`)}
                               onClick={e => {
                                 e.stopPropagation();
                                 onEditJob(job);
@@ -279,6 +281,7 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                             variant="outline"
                             size="icon"
                             className="h-7 w-7 text-red-400 hover:text-red-300"
+                            disabled={busyKeys.has(`cancel:${job.id}`)}
                             onClick={e => {
                               e.stopPropagation();
                               onCancelJob(job.id);
@@ -294,13 +297,14 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-blue-400 hover:text-blue-300"
+                            disabled={busyKeys.has(`retry:${job.id}`)}
                             onClick={e => {
                               e.stopPropagation();
                               onRetryJob(job.id);
                             }}
                             title="ยิงซ้ำทันที (Retry)"
                           >
-                            <RotateCcw className="h-3.5 w-3.5" />
+                            <RotateCcw className={cn('h-3.5 w-3.5', busyKeys.has(`retry:${job.id}`) && 'animate-spin')} />
                           </Button>
                           <Button
                             variant="ghost"
@@ -318,6 +322,7 @@ export const JobQueuePanel: React.FC<JobQueuePanelProps> = ({
                             variant="ghost"
                             size="icon"
                             className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                            disabled={busyKeys.has(`delete:${job.id}`)}
                             onClick={e => {
                               e.stopPropagation();
                               onDeleteJob(job.id);

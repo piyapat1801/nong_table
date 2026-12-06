@@ -9,10 +9,10 @@ import {
   Users,
 } from 'lucide-react';
 import type { ShopDateOption, ShopInfo } from '@/types';
+import { LiveCountdown } from '@/hooks/useNow';
 import {
   cn,
   formatBangkokDateTime,
-  formatCountdown,
   isValidThaiPhone,
 } from '@/lib/utils';
 import { Button, Input } from './ui';
@@ -30,7 +30,6 @@ export interface BookingComposerProps {
   minCalendarDate: string;
   maxCalendarDate: string;
   openTimeStr: string;
-  nowMs: number;
   guestName: string;
   randomNames: string[];
   phone: string;
@@ -59,7 +58,6 @@ export const BookingComposer: React.FC<BookingComposerProps> = ({
   minCalendarDate,
   maxCalendarDate,
   openTimeStr,
-  nowMs,
   guestName,
   randomNames,
   phone,
@@ -116,15 +114,17 @@ export const BookingComposer: React.FC<BookingComposerProps> = ({
                     'h-1.5 w-1.5 rounded-full',
                     acc.session.valid === true
                       ? 'bg-emerald-500'
-                      : acc.session.exists
-                        ? 'bg-amber-400'
-                        : 'bg-red-500'
+                      : acc.session.valid === false || !acc.session.exists
+                        ? 'bg-red-500'
+                        : 'bg-amber-400'
                   )}
                 />
                 <span>{acc.label}</span>
-                {!acc.session.exists && (
+                {!acc.session.exists ? (
                   <span className="text-[10px] text-red-400">(ยังไม่ Login)</span>
-                )}
+                ) : acc.session.valid === false ? (
+                  <span className="text-[10px] text-red-400">(หมดอายุ)</span>
+                ) : null}
               </button>
             );
           })}
@@ -264,7 +264,7 @@ export const BookingComposer: React.FC<BookingComposerProps> = ({
             </div>
             {!selectedDateObj.already_open && (
               <span className="rounded border border-blue-400/30 bg-background/70 px-2 py-1 font-mono text-[11px] font-semibold tabular-nums text-blue-300">
-                อีก {formatCountdown(selectedDateObj.fire_at, nowMs)}
+                <LiveCountdown fireAt={selectedDateObj.fire_at} prefix="อีก " />
               </span>
             )}
           </div>

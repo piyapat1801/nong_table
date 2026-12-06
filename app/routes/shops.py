@@ -16,8 +16,9 @@ from app.schemas import ShopConfigPatch
 from engine import accounts as account_store
 from engine import booking as booking_engine
 from engine.drivers.praao import PraaoDriver, pick_best_seats
-from engine.profile import SHOPS_DIR, TZ_THAI, load_profile
+from engine.profile import TZ_THAI
 from engine.session import get_session_file
+from engine.storage import resolve_shop_file, write_json_atomic
 
 router = APIRouter()
 
@@ -33,9 +34,8 @@ async def list_shops():
 
 @router.patch("/api/shops/{slug}/config")
 async def api_patch_shop_config(slug: str, body: ShopConfigPatch):
-    path = SHOPS_DIR / f"{slug}.json"
-    if not path.exists():
-        raise HTTPException(404, f"ไม่พบร้าน '{slug}'")
+    safe_slug = state.require_shop_exists(slug)
+    path = resolve_shop_file(safe_slug)
     data = json.loads(path.read_text(encoding="utf-8"))
     if body.phone is not None:
         data.setdefault("defaults", {})["phone"] = body.phone.strip()
@@ -58,10 +58,8 @@ async def api_patch_shop_config(slug: str, body: ShopConfigPatch):
     if body.max_retries is not None:
         data["max_retries"] = body.max_retries
 
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    shop_data = state.serialize_shop(slug)
+    write_json_atomic(path, data)
+    shop_data = state.serialize_shop(safe_slug)
     state.broadcast("shop_update", shop_data)
     return shop_data
 
@@ -128,8 +126,8 @@ async def api_praao_seatmap(
     refresh: int = Query(default=0),
     account_id: Optional[str] = Query(default=None),
 ):
-    profile = load_profile("praao")
-    used_acc_id = account_store.normalize_account_id(account_id)
+    profile = state.load_shop_profile("praao")
+    used_acc_id = state.parse_account_id(account_id)
     sess = get_session_file(profile, used_acc_id)
     if not sess.exists() and not account_id:
         for acc in account_store.list_accounts("praao"):
@@ -169,21 +167,51 @@ async def api_praao_seatmap(
                     )
                     page = await ctx.new_page()
                     await booking_engine.install_asset_blocker(page, enabled=profile.block_assets)
-                    await page.goto(
-                        f"{profile.booking_url}?date={target_date}",
-                        wait_until="domcontentloaded",
-                        timeout=20000,
-                    )
-                    ready_sel = profile.selectors.get("session_ready") or profile.sel("name")
                     try:
-                        await page.wait_for_selector(ready_sel, timeout=10000)
+                        await page.goto(
+                            f"{profile.booking_url}?date={target_date}",
+                            wait_until="domcontentloaded",
+                            timeout=20000,
+                        )
+                    except Exception as nav_err:
+                        raise HTTPException(504, f"เชื่อมต่อหน้าแผนผัง PRAAO ไม่สำเร็จชั่วคราว: {nav_err}")
+
+                    # Verify NextAuth session first so hidden forms/slow loads don't falsely mark session expired
+                    auth_state = None
+                    try:
+                        auth_state = await page.evaluate("""async () => {
+                            try {
+                                const r = await fetch('/api/auth/session', { cache: 'no-store' });
+                                if (!r.ok) return null;
+                                const d = await r.json();
+                                return !!(d && d.user);
+                            } catch { return null; }
+                        }""")
                     except Exception:
+                        auth_state = None
+
+                    if auth_state is False:
                         state.session_cache[state.acct_key("praao", used_acc_id)] = {
                             "valid": False,
                             "checked_at": datetime.now(TZ_THAI).isoformat(),
                         }
-                        state.broadcast_shop_session("praao", used_acc_id)
+                        state.broadcast_shop_session("praao", used_acc_id, reason="seatmap")
                         raise HTTPException(401, "Session ของ PRAAO หมดอายุ กรุณากด Login LINE ใหม่")
+
+                    ready_sel = profile.selectors.get("session_ready") or profile.sel("name")
+                    try:
+                        await page.wait_for_selector(ready_sel, timeout=10000)
+                    except Exception:
+                        url_l = page.url.lower()
+                        is_login_redir = any(k in url_l for k in ("/auth", "login", "signin", "sign-in", "line.me"))
+                        if is_login_redir or auth_state is None:
+                            state.session_cache[state.acct_key("praao", used_acc_id)] = {
+                                "valid": False,
+                                "checked_at": datetime.now(TZ_THAI).isoformat(),
+                            }
+                            state.broadcast_shop_session("praao", used_acc_id, reason="seatmap")
+                            raise HTTPException(401, "Session ของ PRAAO หมดอายุ กรุณากด Login LINE ใหม่")
+                        raise HTTPException(504, "หน้าแผนผัง PRAAO โหลดช้ากว่าปกติ กรุณากดรีเฟรชใหม่อีกครั้ง")
 
                     map_state = await drv._fetch_map_state(page, td)
                     floor_url = await page.evaluate("""() => {
@@ -202,7 +230,7 @@ async def api_praao_seatmap(
                         "valid": True,
                         "checked_at": fetched_at_iso,
                     }
-                    state.broadcast_shop_session("praao", used_acc_id)
+                    state.broadcast_shop_session("praao", used_acc_id, reason="seatmap")
                     from_cache = False
                 finally:
                     await browser.close()

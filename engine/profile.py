@@ -5,6 +5,8 @@ from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 from typing import List
 
+from .storage import get_shops_dir, resolve_shop_file
+
 SHOPS_DIR = Path(__file__).resolve().parent.parent / "shops"
 TZ_THAI   = timezone(timedelta(hours=7))
 
@@ -100,14 +102,20 @@ REQUIRED = ["name", "driver", "booking_url", "trpc_url", "timing",
 
 
 def load_profile(name: str) -> Profile:
-    path = SHOPS_DIR / f"{name}.json"
+    shops_dir = get_shops_dir()
+    path = resolve_shop_file(name, shops_dir)
     if not path.exists():
-        available = ", ".join(p.stem for p in SHOPS_DIR.glob("*.json")) or "(ไม่มี)"
-        raise SystemExit(f"❌ ไม่พบ shop profile '{name}' — มีให้เลือก: {available}")
-    data = json.loads(path.read_text(encoding="utf-8"))
+        available = ", ".join(sorted(p.stem for p in shops_dir.glob("*.json"))) or "(ไม่มี)"
+        raise FileNotFoundError(f"❌ ไม่พบ shop profile '{name}' — มีให้เลือก: {available}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise ValueError(f"❌ อ่าน profile '{name}' ไม่สำเร็จ: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"❌ profile '{name}' ต้องเป็น JSON object")
     missing = [k for k in REQUIRED if k not in data]
     if missing:
-        raise SystemExit(f"❌ profile '{name}' ขาด field: {', '.join(missing)}")
+        raise ValueError(f"❌ profile '{name}' ขาด field: {', '.join(missing)}")
     return Profile(
         name=data["name"], driver=data["driver"],
         booking_url=data["booking_url"], trpc_url=data["trpc_url"],
@@ -116,6 +124,6 @@ def load_profile(name: str) -> Profile:
         payload=data["payload"], defaults=data["defaults"],
         parallel_shots=data.get("parallel_shots", 1),
         max_retries=data.get("max_retries", 3),
-        slug=name,
+        slug=path.stem,
         raw=data,
     )

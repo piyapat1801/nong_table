@@ -5,7 +5,8 @@ import type { SeatMapResponse, ShopInfo } from '@/types';
 export function usePraaoSeatMap(
   activeShop: ShopInfo | null,
   selectedDate: string,
-  person: number
+  person: number,
+  preferredAccountId?: string
 ) {
   const [seatMap, setSeatMap] = useState<SeatMapResponse | null>(null);
   const [seatMapLoading, setSeatMapLoading] = useState(false);
@@ -21,7 +22,9 @@ export function usePraaoSeatMap(
     async (refresh = false) => {
       if (!activeShop?.has_seatmap || !selectedDate) return;
       if (!hasSession) {
+        seqRef.current += 1;
         abortRef.current?.abort();
+        setSeatMapLoading(false);
         setSeatMap(null);
         setSeatMapError('ยังไม่ได้ Login ร้าน PRAAO — กดปุ่ม Login LINE ที่แถบด้านซ้ายก่อน');
         return;
@@ -34,7 +37,13 @@ export function usePraaoSeatMap(
       setSeatMapLoading(true);
       setSeatMapError(null);
       try {
-        const res = await api.getPraaoSeatMap(selectedDate, person, refresh, controller.signal);
+        const res = await api.getPraaoSeatMap(
+          selectedDate,
+          person,
+          refresh,
+          controller.signal,
+          preferredAccountId
+        );
         if (seq !== seqRef.current) return;
         setSeatMap(res);
       } catch (e) {
@@ -47,18 +56,20 @@ export function usePraaoSeatMap(
         }
       }
     },
-    [activeShop?.has_seatmap, hasSession, selectedDate, person]
+    [activeShop?.has_seatmap, hasSession, selectedDate, person, preferredAccountId]
   );
 
   useEffect(() => {
     if (!activeShop?.has_seatmap || !selectedDate) {
+      seqRef.current += 1;
       abortRef.current?.abort();
+      setSeatMapLoading(false);
       setSeatMap(null);
       setSeatMapError(null);
       lastDateKeyRef.current = '';
       return;
     }
-    const dateKey = `${activeShop.slug}:${selectedDate}:${hasSession}`;
+    const dateKey = `${activeShop.slug}:${selectedDate}:${hasSession}:${preferredAccountId || ''}`;
     const isSameDateKey = lastDateKeyRef.current === dateKey;
     lastDateKeyRef.current = dateKey;
 
@@ -70,10 +81,11 @@ export function usePraaoSeatMap(
       fetchSeatMap(false);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [activeShop?.slug, activeShop?.has_seatmap, hasSession, selectedDate, person, fetchSeatMap]);
+  }, [activeShop?.slug, activeShop?.has_seatmap, hasSession, selectedDate, person, preferredAccountId, fetchSeatMap]);
 
   useEffect(() => {
     return () => {
+      seqRef.current += 1;
       abortRef.current?.abort();
     };
   }, []);

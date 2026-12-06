@@ -1,4 +1,5 @@
 """Session — ตรวจว่า session ยังใช้ได้ + renew ด้วย LINE login (รองรับ Multi-account)"""
+import asyncio
 import json
 from pathlib import Path
 from typing import Optional
@@ -12,6 +13,7 @@ from .accounts import (
     get_account_session_file,
     get_sessions_dir,
 )
+from .storage import write_json_atomic
 
 SESSIONS_DIR = get_sessions_dir()
 SESSION_FILE = LEGACY_ROOT_SESSION  # legacy default (ratchhour)
@@ -29,8 +31,12 @@ def get_session_file(
     return get_account_session_file(profile_or_slug, account_id, for_write=for_write)
 
 
-async def check_session(profile, logger=None, *, account_id: Optional[str] = None) -> bool:
-    """โหลดหน้าจองทดสอบ — ตรวจว่าฟอร์มโหลดขึ้นจริงและไม่ redirect ไป login"""
+async def check_session_detailed(profile, logger=None, *, account_id: Optional[str] = None) -> Optional[bool]:
+    """ตรวจ session แบบแยกกรณี:
+    - True  : session ใช้งานได้จริง
+    - False : session ไม่มีไฟล์หรือหมดอายุแน่นอน (redirect login / auth=false)
+    - None  : error ชั่วคราวจากเครือข่าย/timeout (ไม่ควรตีความว่า session หมดอายุ)
+    """
     sess = get_session_file(profile, account_id)
     if not sess.exists():
         return False
@@ -43,11 +49,15 @@ async def check_session(profile, logger=None, *, account_id: Optional[str] = Non
             page = await ctx.new_page()
             await page.goto(profile.booking_url,
                             wait_until="domcontentloaded", timeout=15000)
+            url_l = page.url.lower()
+            if any(k in url_l for k in ("/auth", "login", "signin", "sign-in", "line.me")):
+                return False
+
             # 1) เช็ค NextAuth /api/auth/session ก่อน (ทำงานได้ 24 ชม. แม้นอกเวลาเปิดจองที่เว็บซ่อนฟอร์ม)
             try:
                 auth_state = await page.evaluate("""async () => {
                     try {
-                        const r = await fetch('/api/auth/session');
+                        const r = await fetch('/api/auth/session', { cache: 'no-store' });
                         if (!r.ok) return null;
                         const d = await r.json();
                         return !!(d && d.user);
@@ -75,10 +85,16 @@ async def check_session(profile, logger=None, *, account_id: Optional[str] = Non
             return ok
         except Exception as e:
             if logger:
-                logger.debug("check_session error: %s", e)
-            return False
+                logger.debug("check_session transient error: %s", e)
+            return None
         finally:
             await browser.close()
+
+
+async def check_session(profile, logger=None, *, account_id: Optional[str] = None) -> bool:
+    """โหลดหน้าจองทดสอบ — ตรวจว่าฟอร์มโหลดขึ้นจริงและไม่ redirect ไป login"""
+    res = await check_session_detailed(profile, logger=logger, account_id=account_id)
+    return bool(res)
 
 
 async def renew_session(profile, logger=None, *, account_id: Optional[str] = None):
@@ -96,15 +112,16 @@ async def renew_session(profile, logger=None, *, account_id: Optional[str] = Non
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False, args=["--start-maximized"])
         try:
-            ctx  = await browser.new_context(viewport={"width": 430, "height": 932})
+            ctx  = await browser.new_context(
+                viewport={"width": 430, "height": 932},
+                user_agent=profile.user_agent,
+            )
             page = await ctx.new_page()
             await page.goto(profile.booking_url)
-            input("\n  กด Enter เมื่อ login สำเร็จแล้ว...")
+            await asyncio.to_thread(input, "\n  กด Enter เมื่อ login สำเร็จแล้ว...")
             storage = await ctx.storage_state()
             sess = get_session_file(profile, account_id, for_write=True)
-            tmp = sess.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(storage, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(sess)
+            write_json_atomic(sess, storage, trailing_newline=False)
             if logger:
                 try:
                     rel = sess.relative_to(ROOT_DIR)

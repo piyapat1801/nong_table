@@ -11,6 +11,7 @@ import asyncio
 import html
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from datetime import date, datetime
@@ -18,6 +19,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .profile import TZ_THAI
+from .storage import path_lock, write_text_atomic
+
+_VALID_TOKEN_RE = re.compile(r"^[0-9]{5,15}:[A-Za-z0-9_-]{20,}$")
+_VALID_CHAT_ID_RE = re.compile(r"^-?[0-9]{1,20}$")
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = ROOT_DIR / ".env"
@@ -51,32 +56,45 @@ def _parse_env_file(path: Path = ENV_FILE) -> Dict[str, str]:
     return values
 
 
+def _sanitize_env_value(val: str) -> str:
+    if "\r" in val or "\n" in val:
+        raise ValueError("ค่าตั้งค่าต้องไม่มีการขึ้นบรรทัดใหม่")
+    return val
+
+
+def _redact_token(text: str, token: str) -> str:
+    if not text or not token:
+        return text
+    return text.replace(token, _mask_token(token))
+
+
 def _write_env_updates(updates: Dict[str, str], path: Path = ENV_FILE) -> None:
-    lines: List[str] = []
-    if path.exists():
-        lines = path.read_text(encoding="utf-8").splitlines()
+    clean_updates = {k: _sanitize_env_value(str(v)) for k, v in updates.items()}
+    with path_lock(path):
+        lines: List[str] = []
+        if path.exists():
+            lines = path.read_text(encoding="utf-8").splitlines()
 
-    seen = set()
-    new_lines: List[str] = []
-    for raw in lines:
-        stripped = raw.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            k = stripped.split("=", 1)[0].strip()
-            if k in updates:
-                new_lines.append(f"{k}={updates[k]}")
-                seen.add(k)
-                continue
-        new_lines.append(raw)
+        seen = set()
+        new_lines: List[str] = []
+        for raw in lines:
+            stripped = raw.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                k = stripped.split("=", 1)[0].strip()
+                if k in clean_updates:
+                    new_lines.append(f"{k}={clean_updates[k]}")
+                    seen.add(k)
+                    continue
+            new_lines.append(raw)
 
-    for k, v in updates.items():
-        if k not in seen:
-            new_lines.append(f"{k}={v}")
+        for k, v in clean_updates.items():
+            if k not in seen:
+                new_lines.append(f"{k}={v}")
 
-    tmp = path.with_suffix(".env.tmp")
-    tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-    tmp.replace(path)
+        text = "\n".join(new_lines) + "\n"
+        write_text_atomic(path, text)
 
-    for k, v in updates.items():
+    for k, v in clean_updates.items():
         os.environ[k] = v
 
 
@@ -124,9 +142,9 @@ def _api_call(token: str, method: str, payload: Optional[Dict[str, Any]] = None,
             desc = err_json.get("description") or raw or str(e)
         except Exception:
             desc = raw or str(e)
-        return {"ok": False, "error_code": e.code, "description": desc}
+        return {"ok": False, "error_code": e.code, "description": _redact_token(str(desc), token)}
     except Exception as e:
-        return {"ok": False, "description": str(e)}
+        return {"ok": False, "description": _redact_token(str(e), token)}
 
 
 def get_bot_info(token: Optional[str] = None, *, refresh: bool = False) -> Optional[Dict[str, Any]]:
@@ -160,11 +178,16 @@ def get_status(*, fetch_bot: bool = False) -> Dict[str, Any]:
 def save_config(*, bot_token: Optional[str] = None, chat_id: Optional[str] = None, enabled: Optional[bool] = None) -> Dict[str, Any]:
     updates: Dict[str, str] = {}
     if bot_token is not None:
-        cleaned = bot_token.strip()
+        cleaned = _sanitize_env_value(bot_token).strip()
         if cleaned:
+            if not _VALID_TOKEN_RE.match(cleaned):
+                raise ValueError("รูปแบบ TELEGRAM_BOT_TOKEN ไม่ถูกต้อง")
             updates["TELEGRAM_BOT_TOKEN"] = cleaned
     if chat_id is not None:
-        updates["TELEGRAM_CHAT_ID"] = chat_id.strip()
+        cleaned_chat = _sanitize_env_value(chat_id).strip()
+        if cleaned_chat and not _VALID_CHAT_ID_RE.match(cleaned_chat):
+            raise ValueError("รูปแบบ TELEGRAM_CHAT_ID ไม่ถูกต้อง (ต้องเป็นตัวเลข)")
+        updates["TELEGRAM_CHAT_ID"] = cleaned_chat
     if enabled is not None:
         updates["TELEGRAM_ENABLED"] = "true" if enabled else "false"
     if updates:
@@ -275,7 +298,12 @@ def send_message(
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    return _api_call(tok, "sendMessage", payload, timeout=timeout)
+    res = _api_call(tok, "sendMessage", payload, timeout=timeout)
+    # Fallback without inline button if Telegram rejects reply_markup URL (HTTP 400)
+    if not res.get("ok") and reply_markup and res.get("error_code") == 400:
+        payload_plain = {k: v for k, v in payload.items() if k != "reply_markup"}
+        return _api_call(tok, "sendMessage", payload_plain, timeout=timeout)
+    return res
 
 
 def _format_thai_date(d: Any) -> str:

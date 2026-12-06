@@ -15,18 +15,24 @@ router = APIRouter()
 @router.get("/api/events")
 async def events_stream(request: Request):
     q: asyncio.Queue = asyncio.Queue(maxsize=250)
-    state.sse_subscribers.add(q)
 
     async def gen():
+        if state.server_shutting_down:
+            return
+        state.sse_subscribers.add(q)
         try:
             yield f"event: hello\ndata: {json.dumps({'now': datetime.now(TZ_THAI).isoformat()})}\n\n"
-            while True:
+            while not state.server_shutting_down:
                 if await request.is_disconnected():
                     break
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    if msg is None:
+                        break
                     yield msg
                 except asyncio.TimeoutError:
+                    if state.server_shutting_down:
+                        break
                     yield ": ping\n\n"
         finally:
             state.sse_subscribers.discard(q)

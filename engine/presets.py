@@ -8,7 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .accounts import normalize_account_id
 from .profile import TZ_THAI
+from .storage import read_json_file, validate_shop_slug, write_json_atomic
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MAX_PRESETS = 100
@@ -21,25 +23,20 @@ def get_presets_file() -> Path:
     return ROOT_DIR / "presets.json"
 
 
-def _read_all() -> List[Dict[str, Any]]:
+def _read_all(*, strict: bool = False) -> List[Dict[str, Any]]:
     path = get_presets_file()
     if not path.exists():
         return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict) and x.get("id")]
-    except Exception:
-        pass
+    data = read_json_file(path, default_factory=list, strict=strict)
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict) and x.get("id")]
+    if strict:
+        raise ValueError(f"ไฟล์ {path.name} ผิดรูปแบบ (ต้องเป็น JSON list)")
     return []
 
 
 def _write_all(items: List[Dict[str, Any]]) -> None:
-    path = get_presets_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(items[:MAX_PRESETS], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    write_json_atomic(get_presets_file(), items[:MAX_PRESETS])
 
 
 def list_presets(shop: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -56,17 +53,18 @@ def create_preset(data: Dict[str, Any]) -> Dict[str, Any]:
     if len(name) > 50:
         raise ValueError("ชื่อ Preset ต้องไม่เกิน 50 ตัวอักษร")
 
-    shop = str(data.get("shop") or "").strip()
-    if not shop:
-        raise ValueError("กรุณาระบุร้านค้า")
+    shop = validate_shop_slug(str(data.get("shop") or "").strip())
 
     raw_accounts = data.get("account_ids")
     account_ids: List[str] = []
     if isinstance(raw_accounts, list):
         for a in raw_accounts:
             s = str(a).strip()
-            if s and s not in account_ids:
-                account_ids.append(s)
+            if not s:
+                continue
+            norm = normalize_account_id(s)
+            if norm not in account_ids:
+                account_ids.append(norm)
     if not account_ids:
         account_ids = ["default"]
 
@@ -96,14 +94,14 @@ def create_preset(data: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": datetime.now(TZ_THAI).isoformat(),
     }
 
-    items = _read_all()
+    items = _read_all(strict=True)
     items.insert(0, preset)
     _write_all(items)
     return preset
 
 
 def delete_preset(preset_id: str) -> bool:
-    items = _read_all()
+    items = _read_all(strict=True)
     new_items = [x for x in items if x.get("id") != preset_id]
     if len(new_items) == len(items):
         return False

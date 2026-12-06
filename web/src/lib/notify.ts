@@ -18,6 +18,9 @@ export function playSuccessChime() {
       osc.start(t);
       osc.stop(t + 0.36);
     });
+    window.setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 900);
   } catch {
     // ignore audio autoplay restrictions
   }

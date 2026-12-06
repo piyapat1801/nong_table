@@ -8,8 +8,8 @@ export interface TelegramDialogProps {
   status: TelegramStatus | null;
   busy: boolean;
   onClose: () => void;
-  onSave: (patch: { bot_token?: string; chat_id?: string; enabled?: boolean }) => Promise<void>;
-  onDetect: () => Promise<void>;
+  onSave: (patch: { bot_token?: string; chat_id?: string; enabled?: boolean }) => Promise<boolean>;
+  onDetect: () => Promise<string | null>;
   onTest: () => Promise<void>;
 }
 
@@ -25,9 +25,15 @@ export const TelegramDialog: React.FC<TelegramDialogProps> = ({
   const [tokenInput, setTokenInput] = useState('');
   const [chatId, setChatId] = useState('');
   const [enabled, setEnabled] = useState(true);
+  const initializedRef = React.useRef(false);
 
   useEffect(() => {
-    if (!open || !status) return;
+    if (!open) {
+      initializedRef.current = false;
+      return;
+    }
+    if (!status || initializedRef.current) return;
+    initializedRef.current = true;
     setTokenInput('');
     setChatId(status.chat_id || '');
     setEnabled(status.enabled);
@@ -35,6 +41,8 @@ export const TelegramDialog: React.FC<TelegramDialogProps> = ({
 
   const botUsername = status?.bot_username || 'table_nong_bot';
   const botLink = `https://t.me/${botUsername}`;
+  const hasUnsavedChatId = chatId.trim() !== (status?.chat_id || '').trim();
+  const canSendTest = Boolean(status?.has_token && status?.chat_id && !hasUnsavedChatId && !tokenInput.trim());
 
   return (
     <Dialog
@@ -47,12 +55,14 @@ export const TelegramDialog: React.FC<TelegramDialogProps> = ({
         className="space-y-3.5"
         onSubmit={async e => {
           e.preventDefault();
-          await onSave({
+          const ok = await onSave({
             bot_token: tokenInput.trim() || undefined,
             chat_id: chatId.trim(),
             enabled,
           });
-          setTokenInput('');
+          if (ok) {
+            setTokenInput('');
+          }
         }}
       >
         {/* Status Banner */}
@@ -114,7 +124,10 @@ export const TelegramDialog: React.FC<TelegramDialogProps> = ({
               variant="outline"
               size="xs"
               disabled={busy || !status?.has_token}
-              onClick={onDetect}
+              onClick={async () => {
+                const detected = await onDetect();
+                if (detected) setChatId(detected);
+              }}
             >
               <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} />
               ดึง Chat ID อัตโนมัติ
@@ -155,7 +168,12 @@ export const TelegramDialog: React.FC<TelegramDialogProps> = ({
             type="button"
             variant="outline"
             size="sm"
-            disabled={busy || !status?.has_token || (!chatId.trim() && !status?.chat_id)}
+            disabled={busy || !canSendTest}
+            title={
+              !canSendTest && (hasUnsavedChatId || tokenInput.trim())
+                ? 'กรุณากดบันทึกการตั้งค่าก่อนส่งข้อความทดสอบ'
+                : undefined
+            }
             onClick={onTest}
           >
             <Send className="h-3.5 w-3.5" />

@@ -1,287 +1,66 @@
 """PRAAO driver — Direct holdSeats Sniper + Smart Conflict Cascade + Heartbeat + Visible Fallback"""
 import asyncio
 import json
-import math
 import re
 import time
 from datetime import date, datetime, timedelta
+from typing import Optional
 from urllib.parse import quote
 
 from playwright.async_api import async_playwright
 
+from ..booking import SiblingWonError
 from ..profile import TZ_THAI
 from ..session import get_session_file
 from .base import BookingDriver
+from .praao_hold import (
+    origin_of,
+    release_hold,
+    sniper_hold_seats,
+    start_hold_heartbeat,
+    stop_hold_heartbeat,
+)
+from .praao_seats import (
+    is_big_seat,
+    is_sofa_seat,
+    pick_best_seats,
+    rank_seat_candidates,
+    seats_capacity,
+)
+
+__all__ = [
+    "PraaoDriver",
+    "is_big_seat",
+    "is_sofa_seat",
+    "seats_capacity",
+    "rank_seat_candidates",
+    "pick_best_seats",
+]
+
+_STRIP_FULFILL_HEADERS = {"content-encoding", "content-length", "transfer-encoding"}
 
 
-def is_big_seat(name: str) -> bool:
-    u = name.upper()
-    return u.startswith("LL") or u.startswith("RR") or u.startswith("VV")
-
-
-def is_sofa_seat(name: str) -> bool:
-    u = name.upper()
-    return u.startswith("V")
-
-
-def seats_capacity(seat_names: list) -> int:
-    """คำนวณจำนวนคนสูงสุดตามเงื่อนไขร้าน PRAAO:
-    - โต๊ะเล็ก (L/R/V) = 4 คน, โต๊ะใหญ่ (LL/RR/VV) = 6 คน
-    - โต๊ะเล็กชนโต๊ะเล็ก (2 โต๊ะ) = 6 คน
-    - โต๊ะใหญ่ชนโต๊ะเล็ก = 9 คน
-    - โต๊ะใหญ่ชนโต๊ะใหญ่ = 12 คน (เพิ่มใหญ่ +6, เพิ่มเล็ก +3)
-    """
-    if not seat_names:
-        return 0
-    n_big = sum(1 for n in seat_names if is_big_seat(n))
-    n_small = len(seat_names) - n_big
-    if n_big == 0:
-        if n_small == 1:
-            return 4
-        return 6 + 3 * (n_small - 2)
-    return 6 * n_big + 3 * n_small
-
-
-def _dist_to_stage(seat_list: list, stage_center) -> float:
-    cx, cy = stage_center
-    xs = [s.get("positionX", cx) for s in seat_list]
-    ys = [s.get("positionY", cy) for s in seat_list]
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    return math.hypot(mx - cx, my - cy)
-
-
-def rank_seat_candidates(
-    seats: list,
-    forbidden_ids: set,
-    groups: list,
-    person: int,
-    target_date: date,
-    seat_rules: dict,
-    seat_override: list = None,
-    strict_seats: bool = False,
-    limit: int = 24,
-) -> list:
-    """จัดอันดับชุดโต๊ะติดกันทั้งหมดที่ว่างและรองรับ >= person (สำหรับ Smart Conflict Cascade)
-
-    Returns: list of {"seats": [seat_dict, ...], "seat_ids": [...], "names": [...], "capacity": int, "tier": str}
-    """
-    is_weekend = target_date.weekday() in (4, 5)  # ศุกร์-เสาร์
-    max_tables = (
-        seat_rules.get("max_tables_weekend", 3)
-        if is_weekend
-        else seat_rules.get("max_tables_weekday", 5)
-    )
-    stage_center = seat_rules.get("stage_center", [520, 380])
-
-    seat_by_id = {s["id"]: s for s in seats}
-    seat_by_name = {s["name"].upper(): s for s in seats}
-    avail_ids = {
-        s["id"] for s in seats
-        if s["id"] not in forbidden_ids and not s.get("isDisableSeat")
+def sanitize_fulfill_headers(headers: Optional[dict]) -> dict:
+    """Strip compression/length headers when fulfilling with modified uncompressed body."""
+    if not headers:
+        return {"content-type": "application/json; charset=utf-8"}
+    out = {
+        k: v for k, v in headers.items()
+        if str(k).lower() not in _STRIP_FULFILL_HEADERS
     }
-
-    # build group order map from zoneGroups (fallback to seat.groupId/groupOrder)
-    group_ordered = {}
-    group_order_by_id = {}
-    for g in (groups or []):
-        gid = g["id"]
-        ordered_refs = sorted(g.get("seats", []), key=lambda x: x.get("groupOrder", 0))
-        ordered_seats = [seat_by_id[r["id"]] for r in ordered_refs if r["id"] in seat_by_id]
-        if ordered_seats:
-            group_ordered[gid] = ordered_seats
-            for r in ordered_refs:
-                group_order_by_id[r["id"]] = (gid, r.get("groupOrder", 0))
-    for s in seats:
-        gid = s.get("groupId")
-        if gid and gid not in group_ordered:
-            grp_seats = [x for x in seats if x.get("groupId") == gid]
-            grp_seats.sort(key=lambda x: x.get("groupOrder", 0))
-            group_ordered[gid] = grp_seats
-            for idx, x in enumerate(grp_seats):
-                group_order_by_id[x["id"]] = (gid, x.get("groupOrder", idx))
-
-    ranked = []
-    seen_sets = set()
-
-    def add_candidate(sl, names, cap, tier):
-        key = frozenset(s["id"] for s in sl)
-        if key in seen_sets:
-            return
-        seen_sets.add(key)
-        ranked.append({
-            "seats": sl,
-            "seat_ids": [s["id"] for s in sl],
-            "names": names,
-            "capacity": cap,
-            "tier": tier,
-        })
-
-    # ── กรณีผู้ใช้ระบุเลขโต๊ะเอง: ใส่ไว้เป็นอันดับ #1 ─────────────────────────
-    override_err = None
-    if seat_override:
-        chosen = []
-        for raw_name in seat_override:
-            key = raw_name.strip().upper()
-            if not key:
-                continue
-            s = seat_by_name.get(key)
-            if not s:
-                override_err = f"ไม่พบโต๊ะ '{raw_name}' ในแผนผังร้าน PRAAO"
-                break
-            if s["id"] not in avail_ids:
-                override_err = f"โต๊ะ '{s['name']}' ถูกจองแล้วหรือไม่เปิดให้จอง"
-                break
-            chosen.append(s)
-        if override_err:
-            if strict_seats:
-                raise RuntimeError(override_err)
-        elif not chosen:
-            if strict_seats:
-                raise RuntimeError("ยังไม่ได้ระบุเลขโต๊ะ")
-        else:
-            if len(chosen) > max_tables:
-                raise RuntimeError(f"วันดังกล่าวจองได้สูงสุด {max_tables} โต๊ะ/ครั้ง (เลือกมา {len(chosen)})")
-            if len(chosen) > 1:
-                gids = {group_order_by_id.get(s["id"], (None, -1))[0] for s in chosen}
-                if len(gids) != 1 or None in gids:
-                    raise RuntimeError("โต๊ะที่ระบุไม่ได้อยู่กลุ่มเดียวกัน — ร้านไม่อนุญาตให้จองข้ามกลุ่ม")
-                orders = sorted(group_order_by_id[s["id"]][1] for s in chosen)
-                if orders[-1] - orders[0] + 1 != len(orders) or len(set(orders)) != len(orders):
-                    raise RuntimeError("ต้องเลือกโต๊ะเรียงติดกันในกลุ่ม ห้ามเว้น")
-            names = [s["name"] for s in chosen]
-            add_candidate(chosen, names, seats_capacity(names), "ระบุเอง")
-            if strict_seats:
-                return ranked
-
-    # ── ฟังก์ชันหาชุดโต๊ะติดกันทั้งหมดใน 1 กลุ่มที่รองรับ >= person ───────────────
-    def valid_slices(ordered_seats):
-        found = []
-        n = len(ordered_seats)
-        for i in range(n):
-            for length in range(1, min(max_tables, n - i) + 1):
-                sl = ordered_seats[i:i + length]
-                if not all(s["id"] in avail_ids for s in sl):
-                    break
-                names = [s["name"] for s in sl]
-                cap = seats_capacity(names)
-                if cap >= person:
-                    found.append((sl, names, cap))
-        return found
-
-    # ── Tier 1: โซนหน้าเวที/กลุ่มโปรดตามรูป ────────────────────────────────────
-    preferred_groups = seat_rules.get("preferred_groups", [])
-    pref_candidates = []
-    seen_gids = set()
-
-    for pref_idx, name_list in enumerate(preferred_groups):
-        want = {nm.upper() for nm in name_list}
-        matched_gid = None
-        for nm in name_list:
-            s = seat_by_name.get(nm.upper())
-            if s and s.get("groupId"):
-                matched_gid = s["groupId"]
-                break
-        if matched_gid and matched_gid in group_ordered:
-            seen_gids.add(matched_gid)
-            ordered = group_ordered[matched_gid]
-            for sl, names, cap in valid_slices(ordered):
-                in_want = sum(1 for nm in names if nm.upper() in want)
-                if in_want == 0:
-                    continue
-                excess = cap - person
-                price = sum(s.get("price", 0) for s in sl)
-                dist = _dist_to_stage(sl, stage_center)
-                pref_candidates.append(((excess, len(sl), pref_idx, price, dist), sl, names, cap))
-        else:
-            for nm in name_list:
-                s = seat_by_name.get(nm.upper())
-                if s and s["id"] in avail_ids:
-                    cap = seats_capacity([s["name"]])
-                    if cap >= person:
-                        excess = cap - person
-                        dist = _dist_to_stage([s], stage_center)
-                        pref_candidates.append(((excess, 1, pref_idx, s.get("price", 0), dist), [s], [s["name"]], cap))
-
-    pref_candidates.sort(key=lambda x: x[0])
-    for _, sl, names, cap in pref_candidates:
-        add_candidate(sl, names, cap, "โซนหน้าเวที (โปรด)")
-        if len(ranked) >= limit:
-            return ranked
-
-    # ── Tier 2: ขยายไปหาโซนใกล้เคียง (ฝั่งซ้าย/ฝั่งขวา) ────────────────────────
-    if seat_rules.get("fallback_any_group", True):
-        exclude_sofa = seat_rules.get("exclude_sofa_in_fallback", True)
-        fb_candidates = []
-
-        for gid, ordered in group_ordered.items():
-            if gid in seen_gids:
-                continue
-            if exclude_sofa and any(is_sofa_seat(s["name"]) for s in ordered):
-                continue
-            for sl, names, cap in valid_slices(ordered):
-                excess = cap - person
-                dist = _dist_to_stage(sl, stage_center)
-                price = sum(s.get("price", 0) for s in sl)
-                fb_candidates.append(((excess, len(sl), dist, price), sl, names, cap))
-
-        for s in seats:
-            if s.get("groupId") or s["id"] not in avail_ids:
-                continue
-            if exclude_sofa and is_sofa_seat(s["name"]):
-                continue
-            cap = seats_capacity([s["name"]])
-            if cap >= person:
-                dist = _dist_to_stage([s], stage_center)
-                fb_candidates.append(((cap - person, 1, dist, s.get("price", 0)), [s], [s["name"]], cap))
-
-        fb_candidates.sort(key=lambda x: x[0])
-        for _, sl, names, cap in fb_candidates:
-            add_candidate(sl, names, cap, "โซนใกล้เคียง (สำรอง)")
-            if len(ranked) >= limit:
-                return ranked
-
-    if not ranked:
-        if override_err:
-            raise RuntimeError(override_err)
-        raise RuntimeError(
-            f"ไม่พบชุดโต๊ะติดกันที่ว่างสำหรับ {person} คน (จำกัดสูงสุด {max_tables} โต๊ะ/ครั้ง)"
-        )
-    return ranked
-
-
-def pick_best_seats(
-    seats: list,
-    forbidden_ids: set,
-    groups: list,
-    person: int,
-    target_date: date,
-    seat_rules: dict,
-    seat_override: list = None,
-    strict_seats: bool = False,
-) -> dict:
-    """เลือกชุดโต๊ะที่ดีที่สุดอันดับ #1 (backwards-compatible สำหรับ server.py)"""
-    ranked = rank_seat_candidates(
-        seats=seats,
-        forbidden_ids=forbidden_ids,
-        groups=groups,
-        person=person,
-        target_date=target_date,
-        seat_rules=seat_rules,
-        seat_override=seat_override,
-        strict_seats=strict_seats,
-        limit=1,
-    )
-    return ranked[0]
+    if not any(str(k).lower() == "content-type" for k in out):
+        out["content-type"] = "application/json; charset=utf-8"
+    return out
 
 
 class PraaoDriver(BookingDriver):
-    def __init__(self, profile, logger):
-        super().__init__(profile, logger)
+    def __init__(self, profile, logger, *, account_id: str = "default"):
+        super().__init__(profile, logger, account_id=account_id)
         self._last_target_date = None
         self._prewarm_state = None
         self._prewarm_candidates = []
         self._prewarm_plan = None
+        self._plans_from_fallback = False
 
     # ── payload ────────────────────────────────────────────────────────────
     def build_payload(self, name, person, phone, target_date: date, note=None, **options) -> dict:
@@ -321,6 +100,31 @@ class PraaoDriver(BookingDriver):
         }
 
     # ── live tRPC helper (inside browser context) ──────────────────────────
+    async def _fetch_plans_for_date(self, page, target_date: date) -> list:
+        suffix = self.p.payload.get("date_time_suffix", "T12:00:00.000Z")
+        date_iso = f"{target_date.strftime('%Y-%m-%d')}{suffix}"
+        inp = {"0": {"json": {"date": date_iso}, "meta": {"values": {"date": ["Date"]}}}}
+        url = f"/api/trpc/table.checkTablePlanDate?batch=1&input={quote(json.dumps(inp, separators=(',', ':')))}"
+        try:
+            res = await page.evaluate("""async (u) => {
+                const ctrl = new AbortController();
+                const t = setTimeout(() => ctrl.abort(), 4000);
+                try {
+                    const r = await fetch(u, { cache: "no-store", signal: ctrl.signal });
+                    if (!r.ok) return null;
+                    return await r.json();
+                } finally {
+                    clearTimeout(t);
+                }
+            }""", url)
+            if isinstance(res, list) and res and isinstance(res[0], dict) and "error" not in res[0]:
+                plans = ((res[0].get("result") or {}).get("data") or {}).get("json")
+                if isinstance(plans, list):
+                    return plans
+        except Exception:
+            pass
+        return []
+
     async def _fetch_map_state(self, page, target_date: date, *, future_layout_fallback: bool = False) -> dict:
         suffix = self.p.payload.get("date_time_suffix", "T12:00:00.000Z")
 
@@ -353,15 +157,22 @@ class PraaoDriver(BookingDriver):
         plans = unwrap(res1[2]) if isinstance(res1, list) and len(res1) >= 3 else []
 
         used_fallback_date = False
+        plans_from_fallback = False
+        forb_from_fallback = False
+
         if (not zones or not plans) and future_layout_fallback:
             # ก่อน 00:00 วันที่เปิดใหม่บางครั้งยังดึง plan ของวันนั้นไม่ได้ → ยืม layout จากพรุ่งนี้
             fb_date = datetime.now(TZ_THAI).date() + timedelta(days=1)
             res_fb = await _fetch_for_date(fb_date)
             if isinstance(res_fb, list) and len(res_fb) >= 3:
-                zones = zones or (unwrap(res_fb[0]) or [])
-                plans = plans or (unwrap(res_fb[2]) or [])
+                if not zones:
+                    zones = unwrap(res_fb[0]) or []
+                if not plans:
+                    plans = unwrap(res_fb[2]) or []
+                    plans_from_fallback = bool(plans)
                 if not forb:
                     forb = unwrap(res_fb[1]) or {}
+                    forb_from_fallback = bool(forb)
                 used_fallback_date = True
 
         if not zones:
@@ -382,10 +193,10 @@ class PraaoDriver(BookingDriver):
 
         forbidden_ids = set()
         if isinstance(forb, dict):
-            # ถ้าใช้ fallback date สำหรับอนาคตที่ยังไม่เปิด ห้ามเอา orderedSeats ของวันอื่นมาตัดออก
+            # เฉพาะกรณีที่ forb มาจาก fallback date เท่านั้นที่ข้าม ordered/concert/weekend ของวันอื่น
             keys = (
                 ("permanentlyDisabledSeats", "disabledSeats")
-                if used_fallback_date
+                if forb_from_fallback
                 else (
                     "orderedSeats",
                     "disabledSeats",
@@ -404,6 +215,8 @@ class PraaoDriver(BookingDriver):
             "groups": groups or [],
             "plans": plans or [],
             "used_fallback_date": used_fallback_date,
+            "plans_from_fallback": plans_from_fallback,
+            "forb_from_fallback": forb_from_fallback,
         }
 
     def _choose_plan(self, plans: list, arrival_time: str) -> dict:
@@ -415,7 +228,7 @@ class PraaoDriver(BookingDriver):
         self.log.warning("  ⚠️  ไม่พบรอบเวลา %s — ใช้รอบแรก (%s)", arrival_time, plans[0].get("label"))
         return plans[0]
 
-    # ── Direct holdSeats Sniper + Smart Staggered Burst + Conflict Cascade ──
+    # ── Direct holdSeats Sniper & Heartbeat wrappers (backwards-compatible methods) ─
     async def _sniper_hold_seats(
         self,
         page,
@@ -425,298 +238,31 @@ class PraaoDriver(BookingDriver):
         *,
         already_open: bool,
     ) -> dict:
-        """ยิง POST /api/trpc/table.holdSeats?batch=1 ตรงจาก browser context
+        return await sniper_hold_seats(
+            page,
+            candidates,
+            date_iso,
+            burst_offsets_ms,
+            already_open=already_open,
+        )
 
-        - Wave แรกยิงคร่อมเส้นเวลา (Staggered Burst) เช่น [0, 25, 55, 95]ms สำหรับชุดโต๊ะอันดับ #1
-        - ถ้าติด conflict (`conflictingSeatIds`) → ตัดโต๊ะที่ชนใน <1ms แล้ว Cascade ยิงชุดถัดไปทันที
-        - ถ้าได้ holdId ซ้ำจากนัดอื่นใน burst เดียวกัน → auto-release ทันทีไม่ให้ค้างสิทธิ์
-        """
-        raw_offsets = sorted(int(x) for x in (burst_offsets_ms or [0]))
-        if already_open or len(raw_offsets) <= 1:
-            rel_delays = [0]
-        else:
-            base = raw_offsets[0]
-            rel_delays = [max(0, x - base) for x in raw_offsets]
-
-        cand_payload = [
-            {
-                "seatIds": c["seat_ids"],
-                "names": c["names"],
-                "capacity": c["capacity"],
-                "tier": c["tier"],
-            }
-            for c in candidates[:20]
-        ]
-
-        res = await page.evaluate("""async ({ candidates, dateIso, relDelays, alreadyOpen }) => {
-            const tStart = performance.now();
-            const holdUrl = "/api/trpc/table.holdSeats?batch=1";
-            const releaseUrl = "/api/trpc/table.releaseSeats?batch=1";
-
-            const releaseQuiet = (holdId) => {
-                if (!holdId) return;
-                fetch(releaseUrl, {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ "0": { json: { holdId } } }),
-                }).catch(() => {});
-            };
-
-            const callHold = async (seatIds) => {
-                const p0 = performance.now();
-                try {
-                    const r = await fetch(holdUrl, {
-                        method: "POST",
-                        headers: { "content-type": "application/json" },
-                        body: JSON.stringify({
-                            "0": {
-                                json: { seatIds, date: dateIso },
-                                meta: { values: { date: ["Date"] } },
-                            },
-                        }),
-                    });
-                    const text = await r.text();
-                    let data = null;
-                    try { data = JSON.parse(text); } catch { data = { _raw: text }; }
-                    const item = Array.isArray(data) ? data[0] : data;
-                    const dur = performance.now() - p0;
-                    if (item && item.result && item.result.data && item.result.data.json && item.result.data.json.holdId) {
-                        const j = item.result.data.json;
-                        return { ok: true, holdId: j.holdId, expiresAt: j.expiresAt, ttlSeconds: j.ttlSeconds || 300, ms: dur };
-                    }
-                    const errObj = (item && item.error) || {};
-                    const errJson = errObj.json || errObj;
-                    const errData = errJson.data || {};
-                    const msg = errJson.message || `HTTP ${r.status}`;
-                    const conflicts = Array.isArray(errData.conflictingSeatIds) ? errData.conflictingSeatIds : [];
-                    return { ok: false, status: r.status, message: String(msg), conflicts, ms: dur };
-                } catch (e) {
-                    return { ok: false, status: 0, message: String(e), conflicts: [], ms: performance.now() - p0 };
-                }
-            };
-
-            const isNotOpenError = (msg) => {
-                const m = (msg || "").toLowerCase();
-                return (
-                    m.includes("ยังไม่เปิด") ||
-                    m.includes("ยังไม่สามารถ") ||
-                    m.includes("ยังไม่ถึงเวลา") ||
-                    m.includes("not open") ||
-                    m.includes("before open") ||
-                    m.includes("advance")
-                );
-            };
-
-            const isConflictError = (r) => {
-                if (r.conflicts && r.conflicts.length > 0) return true;
-                const m = (r.message || "").toLowerCase();
-                return (
-                    m.includes("ถูกจอง") ||
-                    m.includes("ไม่ว่าง") ||
-                    m.includes("กำลังทำรายการ") ||
-                    m.includes("conflict") ||
-                    m.includes("held") ||
-                    m.includes("already") ||
-                    m.includes("occupied") ||
-                    m.includes("unavailable") ||
-                    r.status === 409
-                );
-            };
-
-            const conflicted = new Set();
-            const history = [];
-
-            // ── Wave 1: Smart Staggered Burst สำหรับ Candidate #0 ──────────────
-            const first = candidates[0];
-            const runWave = (cand, delays) => new Promise((resolve) => {
-                let done = false;
-                let pending = delays.length;
-                const timers = [];
-                let firstConflict = null;
-                let lastErr = null;
-                const extraHolds = [];
-
-                const finish = (val) => {
-                    if (done) return;
-                    done = true;
-                    for (const t of timers) clearTimeout(t);
-                    resolve(val);
-                };
-
-                delays.forEach((delay, waveIdx) => {
-                    const tid = setTimeout(async () => {
-                        if (done) {
-                            pending -= 1;
-                            return;
-                        }
-                        const r = await callHold(cand.seatIds);
-                        pending -= 1;
-                        if (r.ok) {
-                            if (!done) {
-                                finish({ won: true, hold: r, waveIdx });
-                            } else {
-                                extraHolds.push(r.holdId);
-                                releaseQuiet(r.holdId);
-                            }
-                            return;
-                        }
-                        lastErr = r;
-                        if (isConflictError(r) && !firstConflict) {
-                            firstConflict = r;
-                            // โต๊ะนี้โดนชิงแล้วจริงๆ → จบ wave ทันทีเพื่อ cascade ต่อไม่เสียเวลา
-                            finish({ won: false, conflict: r, lastErr: r, waveIdx });
-                            return;
-                        }
-                        if (pending <= 0 && !done) {
-                            finish({ won: false, conflict: firstConflict, lastErr, waveIdx });
-                        }
-                    }, delay);
-                    timers.push(tid);
-                });
-            });
-
-            let waveRes = await runWave(first, relDelays);
-
-            // ถ้า wave แรกทุกนัดยังโดน "ยังไม่เปิด" (กรณี clock offset คลาดนิดหน่อย) → poll ถี่ 40ms ต่ออีกสูงสุด 1.5s
-            if (!waveRes.won && !waveRes.conflict && !alreadyOpen && waveRes.lastErr && isNotOpenError(waveRes.lastErr.message)) {
-                history.push({ names: first.names, outcome: "early", msg: waveRes.lastErr.message });
-                const pollDeadline = performance.now() + 1500;
-                while (performance.now() < pollDeadline) {
-                    await new Promise(r => setTimeout(r, 40));
-                    const r = await callHold(first.seatIds);
-                    if (r.ok) {
-                        waveRes = { won: true, hold: r, waveIdx: 99 };
-                        break;
-                    }
-                    waveRes.lastErr = r;
-                    if (isConflictError(r)) {
-                        waveRes.conflict = r;
-                        break;
-                    }
-                    if (!isNotOpenError(r.message)) {
-                        break;
-                    }
-                }
-            }
-
-            if (waveRes.won) {
-                return {
-                    ok: true,
-                    holdId: waveRes.hold.holdId,
-                    expiresAt: waveRes.hold.expiresAt,
-                    ttlSeconds: waveRes.hold.ttlSeconds,
-                    chosen: first,
-                    candidateIndex: 0,
-                    waveIdx: waveRes.waveIdx,
-                    holdMs: Math.round(performance.now() - tStart),
-                    callMs: Math.round(waveRes.hold.ms),
-                    cascadeAttempts: 1,
-                    history,
-                };
-            }
-
-            // บันทึก conflict ของ Candidate #0
-            const c0Err = waveRes.conflict || waveRes.lastErr || { message: "unknown error", conflicts: [] };
-            history.push({ names: first.names, outcome: "conflict", msg: c0Err.message });
-            if (c0Err.conflicts && c0Err.conflicts.length > 0) {
-                for (const id of c0Err.conflicts) conflicted.add(id);
-            } else {
-                for (const id of first.seatIds) conflicted.add(id);
-            }
-
-            // ── Smart Conflict Cascade: ไล่ยิงแคนดิเดตที่ไม่ชนใน <1ms ──────────────
-            let attempts = 1;
-            let lastCascadeErr = c0Err;
-            for (let idx = 1; idx < candidates.length && attempts < 14; idx++) {
-                const cand = candidates[idx];
-                if (cand.seatIds.some(id => conflicted.has(id))) {
-                    continue;
-                }
-                attempts += 1;
-                const r = await callHold(cand.seatIds);
-                if (r.ok) {
-                    return {
-                        ok: true,
-                        holdId: r.holdId,
-                        expiresAt: r.expiresAt,
-                        ttlSeconds: r.ttlSeconds,
-                        chosen: cand,
-                        candidateIndex: idx,
-                        waveIdx: 0,
-                        holdMs: Math.round(performance.now() - tStart),
-                        callMs: Math.round(r.ms),
-                        cascadeAttempts: attempts,
-                        history,
-                    };
-                }
-                lastCascadeErr = r;
-                history.push({ names: cand.names, outcome: "conflict", msg: r.message });
-                if (r.conflicts && r.conflicts.length > 0) {
-                    for (const id of r.conflicts) conflicted.add(id);
-                } else {
-                    for (const id of cand.seatIds) conflicted.add(id);
-                }
-                if (!isConflictError(r) && !isNotOpenError(r.message)) {
-                    break;
-                }
-            }
-
-            return {
-                ok: false,
-                message: (lastCascadeErr && lastCascadeErr.message) || "ไม่สามารถล็อกโต๊ะได้",
-                holdMs: Math.round(performance.now() - tStart),
-                cascadeAttempts: attempts,
-                history,
-            };
-        }""", {
-            "candidates": cand_payload,
-            "dateIso": date_iso,
-            "relDelays": rel_delays,
-            "alreadyOpen": already_open,
-        })
-        return res
-
-    # ── Heartbeat keep-alive สำหรับ holdId (5 นาที) ───────────────────────────
     def _start_hold_heartbeat(self, page, hold_id: str) -> asyncio.Task:
-        async def _beat():
-            while True:
-                await asyncio.sleep(4.5)
-                try:
-                    if page.is_closed():
-                        return
-                    await page.evaluate("""async (holdId) => {
-                        await fetch("/api/trpc/table.refreshSeatHold?batch=1", {
-                            method: "POST",
-                            headers: { "content-type": "application/json" },
-                            body: JSON.stringify({ "0": { json: { holdId } } }),
-                        });
-                    }""", hold_id)
-                except asyncio.CancelledError:
-                    return
-                except Exception:
-                    return
-
-        return asyncio.create_task(_beat())
+        return start_hold_heartbeat(
+            page,
+            hold_id,
+            origin=origin_of(self.p.booking_url),
+            logger=self.log,
+        )
 
     async def _release_hold(self, page, hold_id: str):
-        if not hold_id:
-            return
-        try:
-            await page.evaluate("""async (holdId) => {
-                await fetch("/api/trpc/table.releaseSeats?batch=1", {
-                    method: "POST",
-                    headers: { "content-type": "application/json" },
-                    body: JSON.stringify({ "0": { json: { holdId } } }),
-                });
-            }""", hold_id)
-        except Exception:
-            pass
+        await release_hold(page, hold_id, origin=origin_of(self.p.booking_url))
 
     # ── Seamless Checkout (นำ holdId จริงต่อเข้าหน้าฟอร์ม PRAAO โดยไม่หลุดล็อก) ──
     async def _open_checkout_with_hold(self, page, target_date: date, payload: dict, hold_info: dict):
         pjson = payload["0"]["json"]
         held_seat_ids = set(pjson["seatId"])
         chosen_names = payload["_praao"]["chosen_seats"]
+        arrival_time = payload["_praao"].get("arrival_time") or ""
         hold_id = hold_info["holdId"]
         expires_at = hold_info["expiresAt"]
         ttl_secs = hold_info.get("ttlSeconds", 300)
@@ -736,11 +282,14 @@ class PraaoDriver(BookingDriver):
                                 j[k] = [sid for sid in j[k] if sid not in held_seat_ids]
                 await route.fulfill(
                     status=resp.status,
-                    headers=resp.headers,
+                    headers=sanitize_fulfill_headers(resp.headers),
                     body=json.dumps(data, ensure_ascii=False),
                 )
             except Exception:
-                await route.continue_()
+                try:
+                    await route.continue_()
+                except Exception:
+                    pass
 
         # 2) Intercept table.holdSeats (คืน holdId จริงที่เราชิงมาแล้วแทนที่จะยิงใหม่แล้วชนตัวเอง!)
         async def _hold_route(route):
@@ -749,11 +298,14 @@ class PraaoDriver(BookingDriver):
                 "expiresAt": expires_at,
                 "ttlSeconds": ttl_secs,
             }}}}]
-            await route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps(body),
-            )
+            try:
+                await route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(body),
+                )
+            except Exception:
+                pass
 
         await page.route("**/api/trpc/*getTableZonesForbiddenSeats*", _forb_route)
         await page.route("**/api/trpc/*table.holdSeats*", _hold_route)
@@ -790,10 +342,26 @@ class PraaoDriver(BookingDriver):
                 except Exception:
                     pass
 
+            # เลือก tablePlan radio โดย match value ก่อน แล้ว fallback ตาม arrival_time text
             radio = page.locator(f'{self.p.sel("plan_radio")}[value="{pjson["tablePlan"]}"]').first
             if await radio.count() > 0:
                 try:
                     await radio.click(force=True, timeout=3000)
+                except Exception:
+                    pass
+            elif arrival_time:
+                try:
+                    radios = await page.locator(self.p.sel("plan_radio")).all()
+                    for r in radios:
+                        txt = await r.evaluate(
+                            "el => (el.closest('label') || el.parentElement)?.innerText || ''"
+                        )
+                        if arrival_time in txt:
+                            await r.click(force=True, timeout=3000)
+                            val = await r.get_attribute("value")
+                            if val:
+                                pjson["tablePlan"] = val
+                            break
                 except Exception:
                     pass
         finally:
@@ -806,11 +374,30 @@ class PraaoDriver(BookingDriver):
             except Exception:
                 pass
 
-    async def _visible_browser_handoff(self, target_date: date, payload: dict, hold_info: dict) -> dict:
+    def _is_order_success_payload(self, data) -> bool:
+        try:
+            self.parse_result(data)
+            return True
+        except Exception:
+            return False
+
+    async def _visible_browser_handoff(
+        self,
+        target_date: date,
+        payload: dict,
+        hold_info: dict,
+        *,
+        cancel_retries_event: Optional[asyncio.Event] = None,
+    ) -> dict:
         """Fallback: เปิดหน้าต่างเบราว์เซอร์ visible พร้อมกรอกฟอร์ม + คง holdId 5 นาทีให้ผู้ใช้กดยืนยันต่อเอง"""
-        self.log.warning("  🖥️  ขั้นตอนยืนยันอัตโนมัติติดขัด — กำลังเปิดเบราว์เซอร์ให้คุณยืนยันต่อเอง (ถือโต๊ะ %s ไว้ให้แล้ว 5 นาที!)",
-                         ", ".join(payload["_praao"]["chosen_seats"]))
-        sess = get_session_file(self.p, getattr(self, "account_id", None))
+        if cancel_retries_event is not None and cancel_retries_event.is_set():
+            raise SiblingWonError("บัญชีอื่นในกลุ่มจองสำเร็จแล้ว — ข้ามการเปิดเบราว์เซอร์ยืนยัน")
+
+        self.log.warning(
+            "  🖥️  ขั้นตอนยืนยันอัตโนมัติติดขัด — กำลังเปิดเบราว์เซอร์ให้คุณยืนยันต่อเอง (ถือโต๊ะ %s ไว้ให้แล้ว 5 นาที!)",
+            ", ".join(payload["_praao"]["chosen_seats"]),
+        )
+        sess = get_session_file(self.p, getattr(self, "account_id", "default"))
         async with async_playwright() as pw:
             vis_browser = await pw.chromium.launch(
                 headless=False,
@@ -828,16 +415,36 @@ class PraaoDriver(BookingDriver):
                 await self._open_checkout_with_hold(vis_page, target_date, payload, hold_info)
                 self.log.info("  👆 กรุณากดยืนยัน/ชำระเงินในหน้าต่างเบราว์เซอร์ที่เปิดขึ้น (ระบบรอผลสูงสุด 4.5 นาที)...")
 
-                resp = await vis_page.wait_for_event(
-                    "response",
-                    predicate=lambda r: "table.createTableOrder" in r.url and r.request.method == "POST",
-                    timeout=270000,
-                )
-                data = await resp.json()
-                return data
+                deadline = time.perf_counter() + 270.0
+                last_data = None
+                while time.perf_counter() < deadline:
+                    if cancel_retries_event is not None and cancel_retries_event.is_set():
+                        raise SiblingWonError("บัญชีอื่นในกลุ่มจองสำเร็จแล้ว — ปิดหน้าต่างยืนยันอัตโนมัติ")
+                    if vis_page.is_closed():
+                        break
+                    rem_ms = max(500, int((deadline - time.perf_counter()) * 1000))
+                    try:
+                        resp = await vis_page.wait_for_event(
+                            "response",
+                            predicate=lambda r: "table.createTableOrder" in r.url and r.request.method == "POST",
+                            timeout=min(rem_ms, 2000),
+                        )
+                    except Exception:
+                        continue
+                    try:
+                        data = await resp.json()
+                    except Exception:
+                        continue
+                    last_data = data
+                    if self._is_order_success_payload(data):
+                        return data
+                    self.log.warning("  ⚠️  คำสั่งยืนยันยังไม่สำเร็จ — หน้าต่างยังเปิดอยู่เพื่อให้คุณกดยืนยันใหม่ได้")
+
+                if last_data is not None:
+                    return last_data
+                raise RuntimeError("หมดเวลารอยืนยันในเบราว์เซอร์หรือหน้าต่างถูกปิดก่อนจองสำเร็จ")
             finally:
-                if hb_task:
-                    hb_task.cancel()
+                await stop_hold_heartbeat(hb_task)
                 try:
                     await vis_browser.close()
                 except Exception:
@@ -875,6 +482,7 @@ class PraaoDriver(BookingDriver):
         self._prewarm_state = state
         self._prewarm_candidates = candidates
         self._prewarm_plan = plan
+        self._plans_from_fallback = bool(state.get("plans_from_fallback"))
 
         best = candidates[0]
         pjson["seatId"] = best["seat_ids"]
@@ -885,6 +493,10 @@ class PraaoDriver(BookingDriver):
         meta["cascade_preview"] = [c["names"] for c in candidates[:5]]
 
         if dry_run:
+            avail_count = sum(
+                1 for s in state["seats"]
+                if s.get("id") not in state["forbidden_ids"] and not s.get("isDisableSeat")
+            )
             self.log.info(
                 "  🪑 [DRY RUN] เป้าหมาย #1 : %s (รองรับ %d คน · %s)",
                 ", ".join(best["names"]), best["capacity"], best["tier"],
@@ -898,7 +510,7 @@ class PraaoDriver(BookingDriver):
             self.log.info(
                 "  📊 [DRY RUN] โต๊ะทั้งหมด %d · ว่าง %d โต๊ะ (ไม่ได้ hold โต๊ะจริง)",
                 len(state["seats"]),
-                len(state["seats"]) - len(state["forbidden_ids"]),
+                avail_count,
             )
             return False
 
@@ -921,7 +533,11 @@ class PraaoDriver(BookingDriver):
         clock=None,
         burst_offsets_ms: list = None,
         already_open: bool = True,
+        cancel_retries_event: Optional[asyncio.Event] = None,
     ) -> dict:
+        if cancel_retries_event is not None and cancel_retries_event.is_set():
+            raise SiblingWonError("บัญชีอื่นในกลุ่มจองสำเร็จแล้ว — หยุดก่อนยิงล็อกโต๊ะ")
+
         target_date = self._last_target_date
         pjson = payload["0"]["json"]
         meta = payload["_praao"]
@@ -945,13 +561,23 @@ class PraaoDriver(BookingDriver):
             attempts = (hold_res or {}).get("cascadeAttempts", 1)
             raise RuntimeError(f"ล็อกโต๊ะไม่สำเร็จหลังลอง {attempts} ชุด: {msg}")
 
+        hold_id = hold_res["holdId"]
         chosen = hold_res["chosen"]
         pjson["seatId"] = chosen["seatIds"]
         meta["chosen_seats"] = chosen["names"]
         meta["chosen_capacity"] = chosen["capacity"]
         meta["chosen_tier"] = chosen["tier"]
-        meta["hold_id"] = hold_res["holdId"]
+        meta["hold_id"] = hold_id
         meta["hold_expires_at"] = hold_res["expiresAt"]
+
+        # หาก plan ที่ได้ตอน pre-warm ยืมมาจากวันพรุ่งนี้ → รีเฟรช tablePlan จริงของ target_date หลังล็อกโต๊ะแล้ว
+        if self._plans_from_fallback and target_date is not None:
+            fresh_plans = await self._fetch_plans_for_date(page, target_date)
+            if fresh_plans:
+                fresh_plan = self._choose_plan(fresh_plans, meta["arrival_time"])
+                self._prewarm_plan = fresh_plan
+                self._plans_from_fallback = False
+                pjson["tablePlan"] = fresh_plan["value"]
 
         hold_ms = hold_res.get("holdMs", round((time.perf_counter() - t_shoot) * 1000))
         cascade_attempts = hold_res.get("cascadeAttempts", 1)
@@ -962,9 +588,15 @@ class PraaoDriver(BookingDriver):
         for h in hold_res.get("history") or []:
             self.log.info("     ↳ ข้าม %s (%s: %s)", "+".join(h["names"]), h["outcome"], h["msg"][:60])
 
+        # หากบัญชีพี่น้องจองสำเร็จพอดีในจังหวะที่เรากำลังยิง hold → ปล่อย hold ทันทีเพื่อไม่ให้กั๊กโต๊ะ
+        if cancel_retries_event is not None and cancel_retries_event.is_set():
+            await self._release_hold(page, hold_id)
+            raise SiblingWonError("บัญชีอื่นในกลุ่มจองสำเร็จแล้ว — ปล่อย hold อัตโนมัติ")
+
         # ── 2) เริ่ม heartbeat ต่ออายุ hold ทุก 4.5s + เข้าฟอร์มยืนยันด้วย holdId จริง ──
-        hb_task = self._start_hold_heartbeat(page, hold_res["holdId"])
+        hb_task = self._start_hold_heartbeat(page, hold_id)
         handoff_used = False
+        order_succeeded = False
         try:
             try:
                 await self._open_checkout_with_hold(page, target_date, payload, hold_res)
@@ -982,13 +614,25 @@ class PraaoDriver(BookingDriver):
 
                 resp = await resp_info.value
                 data = await resp.json()
+            except SiblingWonError:
+                raise
             except Exception as checkout_err:
+                if cancel_retries_event is not None and cancel_retries_event.is_set():
+                    raise SiblingWonError("บัญชีอื่นในกลุ่มจองสำเร็จแล้ว — ข้าม visible handoff")
                 self.log.warning("  ⚠️  checkout อัตโนมัติติดขัด (%s) — สลับเปิดเบราว์เซอร์ visible ให้ยืนยันต่อเอง", checkout_err)
                 handoff_used = True
-                hb_task.cancel()
-                data = await self._visible_browser_handoff(target_date, payload, hold_res)
+                await stop_hold_heartbeat(hb_task)
+                hb_task = None
+                data = await self._visible_browser_handoff(
+                    target_date, payload, hold_res,
+                    cancel_retries_event=cancel_retries_event,
+                )
+
+            order_succeeded = self._is_order_success_payload(data)
         finally:
-            hb_task.cancel()
+            await stop_hold_heartbeat(hb_task)
+            if not order_succeeded:
+                await self._release_hold(page, hold_id)
 
         return {
             "results": [data],

@@ -8,9 +8,10 @@ from datetime import date
 
 
 class BookingDriver(ABC):
-    def __init__(self, profile, logger):
+    def __init__(self, profile, logger, *, account_id: str = "default"):
         self.p = profile
         self.log = logger
+        self.account_id = account_id
 
     @abstractmethod
     def build_payload(self, name: str, person: int, phone: str,

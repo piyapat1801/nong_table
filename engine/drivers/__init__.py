@@ -12,5 +12,5 @@ def get_driver(name: str, profile, logger):
     cls = _REGISTRY.get(name)
     if cls is None:
         avail = ", ".join(_REGISTRY) or "(ไม่มี)"
-        raise SystemExit(f"❌ ไม่รู้จัก driver '{name}' — มี: {avail}")
+        raise ValueError(f"❌ ไม่รู้จัก driver '{name}' — มี: {avail}")
     return cls(profile, logger)

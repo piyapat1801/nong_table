@@ -15,8 +15,8 @@ MONTHS_EN      = ["", "January", "February", "March", "April", "May", "June",
 
 
 class RatchHourDriver(BookingDriver):
-    def __init__(self, profile, logger):
-        super().__init__(profile, logger)
+    def __init__(self, profile, logger, *, account_id: str = "default"):
+        super().__init__(profile, logger, account_id=account_id)
         self._last_target_date = None
         self._prefetched_plan = None
 
@@ -104,7 +104,7 @@ class RatchHourDriver(BookingDriver):
         await cap_loc.wait_for(state="visible", timeout=5000)
 
         matched = False
-        for _ in range(6):
+        for _ in range(12):
             caption = await cap_loc.inner_text()
             y_ok = str(target.year) in caption or str(target.year + 543) in caption
             m_ok = (MONTHS_EN[target.month] in caption
@@ -112,7 +112,28 @@ class RatchHourDriver(BookingDriver):
             if y_ok and m_ok:
                 matched = True
                 break
-            await page.locator(self.p.sel("next_month")).click()
+
+            # Determine direction (forward vs backward) by parsing displayed month/year
+            go_prev = False
+            cap_month = None
+            for m_idx in range(1, 13):
+                if MONTHS_EN[m_idx] in caption or MONTHS_FULL_TH[m_idx] in caption:
+                    cap_month = m_idx
+                    break
+            year_match = re.search(r"\b(20\d{2}|25\d{2})\b", caption)
+            if cap_month and year_match:
+                cap_year = int(year_match.group(1))
+                if cap_year > 2400:
+                    cap_year -= 543
+                if (cap_year, cap_month) > (target.year, target.month):
+                    go_prev = True
+
+            nav_sel = (
+                self.p.selectors.get("prev_month", 'button[name="previous-month"]')
+                if go_prev
+                else self.p.sel("next_month")
+            )
+            await page.locator(nav_sel).click()
             # รอ caption เปลี่ยนจริงแบบ event-driven แทน sleep 300ms
             try:
                 await page.wait_for_function(
@@ -145,7 +166,8 @@ class RatchHourDriver(BookingDriver):
 
     # ── prepare ────────────────────────────────────────────────────────────
     async def prepare_form(self, page, payload: dict, target_date: date,
-                           *, already_open: bool = True, dry_run: bool = False) -> bool:
+                           *, already_open: bool = True, dry_run: bool = False,
+                           gate_timeout_ms: int = None) -> bool:
         self._last_target_date = target_date
         pjson = payload["0"]["json"]
         date_str = target_date.strftime("%Y-%m-%d")
@@ -160,18 +182,48 @@ class RatchHourDriver(BookingDriver):
             self._prefetched_plan = trpc_plans[0]
             payload["0"]["json"]["tablePlan"] = trpc_plans[0]["id"]
 
+        wait_ms = (
+            int(gate_timeout_ms)
+            if gate_timeout_ms is not None
+            else (4000 if (not already_open or dry_run) else 15000)
+        )
+        form_ready = False
+        closed_detected = False
         try:
-            await page.wait_for_selector(
-                self.p.sel("name"),
-                timeout=4000 if (not already_open or dry_run) else 15000,
+            # Race between form `name` input appearing vs closed-gate message appearing
+            state_res = await page.wait_for_function(
+                """(nameSel) => {
+                    if (document.querySelector(nameSel)) return "open";
+                    const txt = (document.body && document.body.innerText) || "";
+                    if (txt.includes("ยังไม่สามารถจองโต๊ะได้") || txt.includes("ยังไม่ถึงเวลา")) {
+                        return "closed";
+                    }
+                    return false;
+                }""",
+                arg=self.p.sel("name"),
+                timeout=wait_ms,
             )
+            outcome = await state_res.json_value()
+            if outcome == "open":
+                form_ready = True
+            elif outcome == "closed":
+                closed_detected = True
         except Exception:
-            body_txt = ""
             try:
-                body_txt = await page.locator("body").inner_text(timeout=2000)
+                if await page.locator(self.p.sel("name")).count() > 0:
+                    form_ready = True
             except Exception:
                 pass
-            if "ยังไม่สามารถจองโต๊ะได้" in body_txt or "ยังไม่ถึงเวลา" in body_txt:
+
+        if not form_ready:
+            body_txt = ""
+            if not closed_detected:
+                try:
+                    body_txt = await page.locator("body").inner_text(timeout=1500)
+                except Exception:
+                    pass
+                closed_detected = ("ยังไม่สามารถจองโต๊ะได้" in body_txt or "ยังไม่ถึงเวลา" in body_txt)
+            if closed_detected:
                 if not already_open and not dry_run:
                     plan_note = f" · pre-fetch plan {self._prefetched_plan['id']}" if self._prefetched_plan else ""
                     self.log.info(
@@ -180,7 +232,7 @@ class RatchHourDriver(BookingDriver):
                     )
                     return False
                 raise RuntimeError("Ratch Hour ปิดรับจองนอกเวลา (เปิดเฉพาะ 12:00–17:00 น.) — ลอง --dry-run ช่วง 12:00–17:00 หรือตั้งคิวรอ 12:00")
-            raise
+            await page.wait_for_selector(self.p.sel("name"), timeout=min(wait_ms, 2000))
 
         await self._pick_date(page, target_date)
 
@@ -208,13 +260,10 @@ class RatchHourDriver(BookingDriver):
             else:
                 raise RuntimeError("ไม่พบ tablePlan ทั้งจากหน้าเว็บและ cache")
 
-        # กรอกฟอร์มเร็วแบบขนาน
-        fill_tasks = [
-            page.locator(self.p.sel("name")).fill(pjson["name"]),
-            page.locator(self.p.sel("person")).fill(str(pjson["person"])),
-            page.locator(self.p.sel("phone")).fill(pjson["contactPhone"]),
-        ]
-        await asyncio.gather(*fill_tasks)
+        # กรอกฟอร์มตามลำดับ (กัน focus race ของ React controlled inputs)
+        await page.locator(self.p.sel("name")).fill(pjson["name"])
+        await page.locator(self.p.sel("person")).fill(str(pjson["person"]))
+        await page.locator(self.p.sel("phone")).fill(pjson["contactPhone"])
         if pjson.get("note"):
             try:
                 await page.locator(self.p.sel("note")).fill(pjson["note"])
@@ -249,15 +298,22 @@ class RatchHourDriver(BookingDriver):
         gate_tries = 0
         while time.perf_counter() < deadline:
             gate_tries += 1
+            rem_ms = max(400, min(1200, int((deadline - time.perf_counter()) * 1000)))
             try:
-                return await self.prepare_form(page, payload, target_date, already_open=True, dry_run=False)
+                return await self.prepare_form(
+                    page, payload, target_date,
+                    already_open=True, dry_run=False, gate_timeout_ms=rem_ms,
+                )
             except RuntimeError as e:
                 if "ปิดรับจองนอกเวลา" in str(e) and time.perf_counter() < deadline:
                     self.log.debug("  ⏳ gate ยังไม่เปิด (ลอง #%d) — reload ทันที...", gate_tries)
                     await asyncio.sleep(0.06)
                     continue
                 raise
-        return await self.prepare_form(page, payload, target_date, already_open=True, dry_run=False)
+        return await self.prepare_form(
+            page, payload, target_date,
+            already_open=True, dry_run=False, gate_timeout_ms=3000,
+        )
 
     # ── shoot (duplicate-safe staggered wave) ────────────────────────────────
     async def shoot(
@@ -270,6 +326,7 @@ class RatchHourDriver(BookingDriver):
         clock=None,
         burst_offsets_ms: list = None,
         already_open: bool = True,
+        cancel_retries_event=None,
     ) -> dict:
         t0 = time.perf_counter()
         if not pre_clicked:
@@ -285,17 +342,22 @@ class RatchHourDriver(BookingDriver):
         # ถ้านัดแรกสำเร็จทันที → ยกเลิก timer ของนัดถัดไปทั้งหมด (ลดโอกาสจองซ้ำ)
         # ถ้านัดแรกโดน "ยังไม่เปิด" → นัดถัดไปที่เหลื่อมเวลาไว้ (+35ms, +90ms) จะยิงต่อทันที
         raw_offsets = sorted(int(x) for x in (burst_offsets_ms or [0]))
-        n_shots = max(1, min(int(parallel), len(raw_offsets))) if parallel > 1 else 1
-        if already_open or n_shots == 1:
+        if already_open or (int(parallel) <= 1 and len(raw_offsets) <= 1):
             rel_delays = [0]
         else:
+            n_shots = max(1, min(max(int(parallel), len(raw_offsets)), len(raw_offsets)))
             base = raw_offsets[0]
             rel_delays = [max(0, x - base) for x in raw_offsets[:n_shots]]
 
         res = await page.evaluate("""
             async ({ url, payload, relDelays }) => {
-                const isOk = (r) =>
-                    Array.isArray(r) ? !("error" in (r[0] || {})) : (r && !("error" in r) && !r._neterr);
+                const isOk = (r) => {
+                    const item = Array.isArray(r) ? r[0] : r;
+                    if (!item || typeof item !== "object" || item._neterr || "error" in item) {
+                        return false;
+                    }
+                    return !!(item.result && item.result.data && item.result.data.json && typeof item.result.data.json === "object");
+                };
 
                 const fire = () => fetch(url, {
                     method: "POST",
@@ -311,6 +373,7 @@ class RatchHourDriver(BookingDriver):
                 return await new Promise((resolve) => {
                     let done = false;
                     let pending = relDelays.length;
+                    let inFlight = 0;
                     const timers = [];
                     const results = [];
                     let okCount = 0;
@@ -329,12 +392,25 @@ class RatchHourDriver(BookingDriver):
                                 pending -= 1;
                                 return;
                             }
+                            inFlight += 1;
                             const r = await fire();
+                            inFlight -= 1;
                             results.push(r);
                             pending -= 1;
                             if (isOk(r)) {
                                 okCount += 1;
                                 if (!winner) winner = r;
+                                // Cancel any un-fired timers immediately; if another shot is already in flight,
+                                // wait briefly for it only to accurately report okCount > 1 duplicate bookings
+                                for (const t of timers) clearTimeout(t);
+                                if (inFlight <= 0) {
+                                    finish();
+                                    return;
+                                }
+                                setTimeout(() => finish(), 120);
+                                return;
+                            }
+                            if (winner && inFlight <= 0) {
                                 finish();
                                 return;
                             }

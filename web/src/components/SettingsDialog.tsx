@@ -29,38 +29,48 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onSave,
 }) => {
   const [phone, setPhone] = useState('');
-  const [prewarmSecs, setPrewarmSecs] = useState(90);
-  const [marginMs, setMarginMs] = useState(10);
-  const [parallelShots, setParallelShots] = useState(1);
-  const [maxRetries, setMaxRetries] = useState(3);
+  const [prewarmSecs, setPrewarmSecs] = useState('90');
+  const [marginMs, setMarginMs] = useState('10');
+  const [parallelShots, setParallelShots] = useState('1');
+  const [maxRetries, setMaxRetries] = useState('3');
   const [rttLead, setRttLead] = useState(true);
   const [blockAssets, setBlockAssets] = useState(true);
-  const [resyncBeforeSecs, setResyncBeforeSecs] = useState(12);
+  const [resyncBeforeSecs, setResyncBeforeSecs] = useState('12');
   const [burstText, setBurstText] = useState('-15, 10, 40, 80');
 
   useEffect(() => {
-    if (!shop) return;
+    if (!open || !shop) return;
     setPhone(shop.defaults.phone || '');
-    setPrewarmSecs(shop.timing.prewarm_secs);
-    setMarginMs(shop.timing.fire_margin_ms);
-    setParallelShots(shop.parallel_shots);
-    setMaxRetries(shop.max_retries);
+    setPrewarmSecs(String(shop.timing.prewarm_secs));
+    setMarginMs(String(shop.timing.fire_margin_ms));
+    setParallelShots(String(shop.parallel_shots));
+    setMaxRetries(String(shop.max_retries));
     setRttLead(shop.timing.rtt_lead ?? true);
     setBlockAssets(shop.timing.block_assets ?? true);
-    setResyncBeforeSecs(shop.timing.resync_before_secs ?? 12);
+    setResyncBeforeSecs(String(shop.timing.resync_before_secs ?? 12));
     const burst = shop.timing.burst_offsets_ms?.length ? shop.timing.burst_offsets_ms : [0];
     setBurstText(burst.join(', '));
-  }, [shop, open]);
+    // Only reset form when dialog opens or active shop changes (not on background SSE session_update)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, shop?.slug]);
 
   if (!shop) return null;
 
   const parseBurst = (txt: string): number[] => {
     const nums = txt
       .split(/[,\s]+/)
+      .filter(Boolean)
       .map(s => Number(s.trim()))
       .filter(n => Number.isFinite(n))
+      .slice(0, 8)
       .map(n => Math.max(-500, Math.min(2000, Math.round(n))));
     return nums.length > 0 ? nums.sort((a, b) => a - b) : [0];
+  };
+
+  const clampInt = (raw: string, min: number, max: number, fallback: number): number => {
+    const n = Number(raw);
+    if (!raw.trim() || !Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
   };
 
   return (
@@ -76,13 +86,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           e.preventDefault();
           onSave({
             phone,
-            prewarm_secs: Number(prewarmSecs) || 90,
-            fire_margin_ms: Number.isFinite(Number(marginMs)) ? Number(marginMs) : 10,
-            parallel_shots: Number(parallelShots) || 1,
-            max_retries: Number(maxRetries) || 3,
+            prewarm_secs: clampInt(prewarmSecs, 10, 600, shop.timing.prewarm_secs || 90),
+            fire_margin_ms: clampInt(marginMs, -200, 5000, shop.timing.fire_margin_ms ?? 10),
+            parallel_shots: clampInt(parallelShots, 1, 5, shop.parallel_shots || 1),
+            max_retries: clampInt(maxRetries, 1, 10, shop.max_retries || 3),
             rtt_lead: rttLead,
             block_assets: blockAssets,
-            resync_before_secs: Math.max(4, Math.min(60, Number(resyncBeforeSecs) || 12)),
+            resync_before_secs: clampInt(resyncBeforeSecs, 4, 60, shop.timing.resync_before_secs ?? 12),
             burst_offsets_ms: parseBurst(burstText),
           });
         }}
@@ -109,7 +119,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               min={10}
               max={600}
               value={prewarmSecs}
-              onChange={e => setPrewarmSecs(Number(e.target.value))}
+              onChange={e => setPrewarmSecs(e.target.value)}
             />
           </div>
           <div>
@@ -121,7 +131,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               min={-200}
               max={5000}
               value={marginMs}
-              onChange={e => setMarginMs(Number(e.target.value))}
+              onChange={e => setMarginMs(e.target.value)}
             />
           </div>
         </div>
@@ -136,7 +146,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               min={1}
               max={5}
               value={parallelShots}
-              onChange={e => setParallelShots(Number(e.target.value))}
+              onChange={e => setParallelShots(e.target.value)}
             />
           </div>
           <div>
@@ -148,7 +158,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               min={1}
               max={10}
               value={maxRetries}
-              onChange={e => setMaxRetries(Number(e.target.value))}
+              onChange={e => setMaxRetries(e.target.value)}
             />
           </div>
         </div>
@@ -179,14 +189,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 min={4}
                 max={60}
                 value={resyncBeforeSecs}
-                onChange={e => setResyncBeforeSecs(Number(e.target.value))}
+                onChange={e => setResyncBeforeSecs(e.target.value)}
                 aria-label="Re-sync ก่อนยิง (วินาที)"
                 className="font-mono text-xs"
               />
             </div>
           </div>
           <p className="-mt-1 text-[10.5px] text-muted-foreground">
-            คั่น Burst ด้วยจุลภาค เช่น <code className="text-zinc-300">-15, 10, 40, 80</code> · Re-sync วัดเวลาเซิร์ฟเวอร์ซ้ำก่อนยิง (4–60 วิ)
+            คั่น Burst ด้วยจุลภาคสูงสุด 8 ค่า เช่น <code className="text-zinc-300">-15, 10, 40, 80</code> · Re-sync วัดเวลาเซิร์ฟเวอร์ซ้ำก่อนยิง (4–60 วิ)
           </p>
 
           <label className="flex cursor-pointer items-center justify-between gap-2 text-xs">

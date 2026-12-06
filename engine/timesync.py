@@ -52,26 +52,40 @@ def _parse_http_date(date_hdr: str) -> Optional[float]:
         return None
 
 
-async def _probe_via_page(page, path_or_url: str):
-    """ยิง HEAD ภายใน browser context เพื่อใช้ HTTP/2 socket เดียวกับตอนยิงจริง"""
-    res = await page.evaluate("""async (url) => {
-        const t0 = Date.now();
-        const p0 = performance.now();
-        try {
-            const r = await fetch(url, { method: "HEAD", cache: "no-store" });
-            const p1 = performance.now();
-            const t1 = Date.now();
-            return {
-                ok: true,
-                date: r.headers.get("date") || "",
-                t0: t0 / 1000,
-                t1: t1 / 1000,
-                rtt: (p1 - p0) / 1000,
-            };
-        } catch (e) {
-            return { ok: false, err: String(e) };
-        }
-    }""", path_or_url)
+async def _probe_via_page(page, path_or_url: str, *, timeout_ms: int = 1200):
+    """ยิง HEAD ภายใน browser context เพื่อใช้ HTTP/2 socket เดียวกับตอนยิงจริง (มี AbortController timeout)"""
+    try:
+        res = await asyncio.wait_for(
+            page.evaluate("""async ({ url, timeoutMs }) => {
+                const t0 = Date.now();
+                const p0 = performance.now();
+                const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+                const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+                try {
+                    const r = await fetch(url, {
+                        method: "HEAD",
+                        cache: "no-store",
+                        signal: ctrl ? ctrl.signal : undefined,
+                    });
+                    const p1 = performance.now();
+                    const t1 = Date.now();
+                    return {
+                        ok: true,
+                        date: r.headers.get("date") || "",
+                        t0: t0 / 1000,
+                        t1: t1 / 1000,
+                        rtt: (p1 - p0) / 1000,
+                    };
+                } catch (e) {
+                    return { ok: false, err: String(e) };
+                } finally {
+                    if (timer) clearTimeout(timer);
+                }
+            }""", {"url": path_or_url, "timeoutMs": int(timeout_ms)}),
+            timeout=(timeout_ms / 1000.0) + 0.8,
+        )
+    except Exception:
+        return None
     if not res or not res.get("ok") or not res.get("date"):
         return None
     srv = _parse_http_date(res["date"])
@@ -81,11 +95,11 @@ async def _probe_via_page(page, path_or_url: str):
     return (srv, mid, float(res["rtt"]))
 
 
-async def _probe_via_api(api_request, url: str):
+async def _probe_via_api(api_request, url: str, *, timeout_ms: int = 2500):
     t0 = time.time()
     p0 = time.perf_counter()
     try:
-        resp = await api_request.head(url, timeout=5000)
+        resp = await api_request.head(url, timeout=timeout_ms)
         date_hdr = resp.headers.get("date")
     except Exception:
         return None
@@ -97,20 +111,31 @@ async def _probe_via_api(api_request, url: str):
     return (srv, (t0 + t1) / 2.0, p1 - p0)
 
 
-async def keepalive_ping(page, url: str) -> Optional[float]:
+async def keepalive_ping(page, url: str, *, timeout_ms: int = 1200) -> Optional[float]:
     """อุ่น HTTP/2 + TLS socket ใน browser ก่อนเวลายิงจริง คืนค่า RTT (ms)"""
     try:
         parsed = urlparse(url)
         target = parsed.path or "/"
-        res = await page.evaluate("""async (u) => {
-            const p0 = performance.now();
-            try {
-                await fetch(u, { method: "HEAD", cache: "no-store" });
-                return performance.now() - p0;
-            } catch {
-                return null;
-            }
-        }""", target)
+        res = await asyncio.wait_for(
+            page.evaluate("""async ({ u, timeoutMs }) => {
+                const p0 = performance.now();
+                const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+                const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+                try {
+                    await fetch(u, {
+                        method: "HEAD",
+                        cache: "no-store",
+                        signal: ctrl ? ctrl.signal : undefined,
+                    });
+                    return performance.now() - p0;
+                } catch {
+                    return null;
+                } finally {
+                    if (timer) clearTimeout(timer);
+                }
+            }""", {"u": target, "timeoutMs": int(timeout_ms)}),
+            timeout=(timeout_ms / 1000.0) + 0.5,
+        )
         return float(res) if res is not None else None
     except Exception:
         return None

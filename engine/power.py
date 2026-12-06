@@ -27,12 +27,18 @@ def _default_set_execution_state(flags: int) -> bool:
 
 
 class KeepAwakeManager:
-    """Reference-counted Windows keep-awake controller."""
+    """Reference-counted Windows keep-awake controller.
+
+    Tracks manual `acquire()`/`release()` refs (e.g. CLI countdown) and
+    server `sync_active_jobs()` refs separately so neither side can wipe out
+    the other's active `ES_SYSTEM_REQUIRED` flag on the shared Windows thread.
+    """
 
     def __init__(self, set_state_fn: Optional[Callable[[int], bool]] = None):
         self._set_state = set_state_fn or _default_set_execution_state
         self._lock = threading.Lock()
-        self._ref_count = 0
+        self._manual_refs = 0
+        self._synced_jobs = 0
         self._active = False
 
     @property
@@ -43,39 +49,48 @@ class KeepAwakeManager:
     @property
     def ref_count(self) -> int:
         with self._lock:
-            return self._ref_count
+            return self._manual_refs + self._synced_jobs
 
     def _apply_locked(self, want_active: bool) -> bool:
         if want_active == self._active:
             return self._active
         flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if want_active else ES_CONTINUOUS
-        self._set_state(flags)
-        self._active = want_active
+        ok = bool(self._set_state(flags))
+        if want_active:
+            self._active = ok
+        else:
+            self._active = False
         return self._active
 
     def acquire(self) -> bool:
         with self._lock:
-            self._ref_count += 1
-            return self._apply_locked(True)
+            self._manual_refs += 1
+            return self._apply_locked((self._manual_refs + self._synced_jobs) > 0)
 
     def release(self) -> bool:
         with self._lock:
-            self._ref_count = max(0, self._ref_count - 1)
-            return self._apply_locked(self._ref_count > 0)
+            self._manual_refs = max(0, self._manual_refs - 1)
+            return self._apply_locked((self._manual_refs + self._synced_jobs) > 0)
 
     def sync_active_jobs(self, active_job_count: int) -> bool:
         """Synchronize state directly with the server's active job count."""
         with self._lock:
-            self._ref_count = max(0, int(active_job_count))
-            return self._apply_locked(self._ref_count > 0)
+            self._synced_jobs = max(0, int(active_job_count))
+            return self._apply_locked((self._manual_refs + self._synced_jobs) > 0)
 
     def reset(self) -> None:
         with self._lock:
-            self._ref_count = 0
+            self._manual_refs = 0
+            self._synced_jobs = 0
             self._apply_locked(False)
 
 
 _GLOBAL_KEEP_AWAKE = KeepAwakeManager()
+
+
+def get_keep_awake_manager() -> KeepAwakeManager:
+    """Return the process-wide KeepAwakeManager singleton."""
+    return _GLOBAL_KEEP_AWAKE
 
 
 @contextlib.contextmanager

@@ -75,18 +75,23 @@ export const PraaoSeatMap: React.FC<PraaoSeatMapProps> = ({
     return list.map(seatRect);
   }, [activeNames, seatByName]);
 
-  const handleSeatClick = (s: SeatItem) => {
-    if (!s.available) return;
-    setClickHint(null);
-    if (mode !== 'manual') {
-      onModeChange('manual');
-      onManualSeatsChange([s.name]);
-      return;
-    }
+  const invalidSelectedNames = useMemo(() => {
+    if (mode !== 'manual' || !seatMap) return [];
+    return manualSeats.filter(nm => {
+      const s = seatByName.get(nm);
+      return !s || !s.available;
+    });
+  }, [mode, seatMap, manualSeats, seatByName]);
 
-    if (manualSeats.includes(s.name)) {
+  const exceedsMaxTables = Boolean(
+    mode === 'manual' && seatMap && manualSeats.length > seatMap.max_tables
+  );
+
+  const handleSeatClick = (s: SeatItem) => {
+    // Allow deselecting a seat that is already in manualSeats even if it just became unavailable
+    if (mode === 'manual' && manualSeats.includes(s.name)) {
+      setClickHint(null);
       const next = manualSeats.filter(nm => nm !== s.name);
-      // Verify remaining seats stay contiguous if >1
       if (next.length > 1) {
         const orders = next
           .map(nm => seatByName.get(nm)?.groupOrder ?? -1)
@@ -97,6 +102,14 @@ export const PraaoSeatMap: React.FC<PraaoSeatMapProps> = ({
         }
       }
       onManualSeatsChange(next);
+      return;
+    }
+
+    if (!s.available) return;
+    setClickHint(null);
+    if (mode !== 'manual') {
+      onModeChange('manual');
+      onManualSeatsChange([s.name]);
       return;
     }
 
@@ -289,103 +302,128 @@ export const PraaoSeatMap: React.FC<PraaoSeatMapProps> = ({
         </div>
       )}
 
+      {/* Invalid Manual Selection Warning */}
+      {(invalidSelectedNames.length > 0 || exceedsMaxTables) && seatMap && !error && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200">
+          <span>
+            {invalidSelectedNames.length > 0
+              ? `โต๊ะที่เลือกไว้ (${invalidSelectedNames.join(', ')}) ถูกจองแล้วหรือไม่ว่างในวันนี้ — คลิกโต๊ะเดิมเพื่อเอาออกหรือกดล้าง`
+              : `เลือกไว้ ${manualSeats.length} โต๊ะ เกินสิทธิ์สูงสุดของวันนี้ (${seatMap.max_tables} โต๊ะ)`}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => onManualSeatsChange([])}
+          >
+            ล้างที่เลือก
+          </Button>
+        </div>
+      )}
+
       {/* Interactive SVG Map */}
       {seatMap && !error && (
-        <div className="relative overflow-hidden bg-zinc-950 p-2">
+        <div className="relative bg-zinc-950 p-2">
           {loading && (
             <div className="pointer-events-none absolute right-4 top-4 z-10 inline-flex items-center gap-1.5 rounded-full border border-border bg-zinc-900/90 px-2.5 py-1 text-[11px] text-zinc-200 shadow-md backdrop-blur">
               <RefreshCw className="h-3 w-3 animate-spin text-primary" />
               กำลังอัปเดตผัง...
             </div>
           )}
-          <svg
-            viewBox="0 215 1000 570"
-            className="h-auto w-full select-none rounded border border-border/60"
-          >
-            <image
-              href={seatMap.floor_image}
-              x="0"
-              y="0"
-              width="1000"
-              height="1000"
-              preserveAspectRatio="xMidYMid meet"
-            />
-
-            {/* Connecting line between selected/recommended seats */}
-            {activeBoxes.length > 1 && (
-              <polyline
-                points={activeBoxes.map(b => `${b.cx},${b.cy}`).join(' ')}
-                fill="none"
-                stroke={mode === 'auto' ? '#10b981' : '#3b82f6'}
-                strokeWidth="5"
-                strokeLinecap="round"
-                strokeDasharray="7 4"
-                opacity="0.95"
+          <div className="overflow-x-auto rounded border border-border/60">
+            <svg
+              viewBox="0 215 1000 570"
+              className="h-auto w-full min-w-[680px] select-none sm:min-w-0"
+            >
+              <image
+                href={seatMap.floor_image}
+                x="0"
+                y="0"
+                width="1000"
+                height="1000"
+                preserveAspectRatio="xMidYMid meet"
               />
-            )}
 
-            {/* Seat hit areas */}
-            {seatMap.seats.map(s => {
-              const b = seatRect(s);
-              const isSelected = activeSet.has(s.name);
-              const dimmed =
-                mode === 'manual' &&
-                activeGroupId !== null &&
-                !isSelected &&
-                s.groupId !== activeGroupId;
-              const rx = Math.min(b.w, b.h) / 2;
+              {/* Connecting line between selected/recommended seats */}
+              {activeBoxes.length > 1 && (
+                <polyline
+                  points={activeBoxes.map(b => `${b.cx},${b.cy}`).join(' ')}
+                  fill="none"
+                  stroke={mode === 'auto' ? '#10b981' : '#3b82f6'}
+                  strokeWidth="5"
+                  strokeLinecap="round"
+                  strokeDasharray="7 4"
+                  opacity="0.95"
+                />
+              )}
 
-              let fill = 'rgba(24, 24, 27, 0.08)';
-              let stroke = 'rgba(255, 255, 255, 0.25)';
-              let strokeW = 1.2;
+              {/* Seat hit areas */}
+              {seatMap.seats.map(s => {
+                const b = seatRect(s);
+                const isSelected = activeSet.has(s.name);
+                const isManualSelected = mode === 'manual' && manualSeats.includes(s.name);
+                const dimmed =
+                  mode === 'manual' &&
+                  activeGroupId !== null &&
+                  !isSelected &&
+                  s.groupId !== activeGroupId;
+                const rx = Math.min(b.w, b.h) / 2;
 
-              if (!s.available) {
-                fill = 'rgba(239, 68, 68, 0.55)';
-                stroke = 'rgba(248, 113, 113, 0.85)';
-              } else if (isSelected) {
-                fill = mode === 'auto' ? 'rgba(16, 185, 129, 0.38)' : 'rgba(37, 99, 235, 0.45)';
-                stroke = mode === 'auto' ? '#34d399' : '#60a5fa';
-                strokeW = 3.2;
-              } else if (dimmed) {
-                fill = 'rgba(9, 9, 11, 0.55)';
-                stroke = 'rgba(255, 255, 255, 0.08)';
-              }
+                let fill = 'rgba(24, 24, 27, 0.08)';
+                let stroke = 'rgba(255, 255, 255, 0.25)';
+                let strokeW = 1.2;
 
-              return (
-                <g
-                  key={s.id}
-                  onClick={() => handleSeatClick(s)}
-                  onMouseEnter={() => setHoveredSeat(s)}
-                  onMouseLeave={() => setHoveredSeat(null)}
-                  style={{ cursor: s.available ? 'pointer' : 'not-allowed' }}
-                >
-                  <rect
-                    x={b.x - 1}
-                    y={b.y - 1}
-                    width={b.w + 2}
-                    height={b.h + 2}
-                    rx={rx}
-                    fill={fill}
-                    stroke={stroke}
-                    strokeWidth={strokeW}
-                  />
-                  {!s.available && (
-                    <text
-                      x={b.cx}
-                      y={b.cy + 4}
-                      textAnchor="middle"
-                      fill="#ffffff"
-                      fontSize="12"
-                      fontWeight="700"
-                      pointerEvents="none"
-                    >
-                      ×
-                    </text>
-                  )}
-                </g>
-              );
-            })}
-          </svg>
+                if (!s.available && isManualSelected) {
+                  fill = 'rgba(239, 68, 68, 0.65)';
+                  stroke = '#fbbf24';
+                  strokeW = 3.2;
+                } else if (!s.available) {
+                  fill = 'rgba(239, 68, 68, 0.55)';
+                  stroke = 'rgba(248, 113, 113, 0.85)';
+                } else if (isSelected) {
+                  fill = mode === 'auto' ? 'rgba(16, 185, 129, 0.38)' : 'rgba(37, 99, 235, 0.45)';
+                  stroke = mode === 'auto' ? '#34d399' : '#60a5fa';
+                  strokeW = 3.2;
+                } else if (dimmed) {
+                  fill = 'rgba(9, 9, 11, 0.55)';
+                  stroke = 'rgba(255, 255, 255, 0.08)';
+                }
+
+                return (
+                  <g
+                    key={s.id}
+                    onClick={() => handleSeatClick(s)}
+                    onMouseEnter={() => setHoveredSeat(s)}
+                    onMouseLeave={() => setHoveredSeat(null)}
+                    style={{ cursor: s.available || isManualSelected ? 'pointer' : 'not-allowed' }}
+                  >
+                    <rect
+                      x={b.x - 1}
+                      y={b.y - 1}
+                      width={b.w + 2}
+                      height={b.h + 2}
+                      rx={rx}
+                      fill={fill}
+                      stroke={stroke}
+                      strokeWidth={strokeW}
+                    />
+                    {!s.available && (
+                      <text
+                        x={b.cx}
+                        y={b.cy + 4}
+                        textAnchor="middle"
+                        fill="#ffffff"
+                        fontSize="12"
+                        fontWeight="700"
+                        pointerEvents="none"
+                      >
+                        ×
+                      </text>
+                    )}
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
 
           {/* Compact Legend */}
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">

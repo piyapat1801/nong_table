@@ -10,11 +10,12 @@ from app import state
 from app.schemas import CreateBatchJobRequest, CreateJobRequest, EditJobRequest
 from app.services.job_runner import (
     build_job_record,
+    session_watchdog,
     start_job_runner,
     validate_target_date,
 )
 from engine import accounts as account_store
-from engine.profile import TZ_THAI, load_profile
+from engine.profile import TZ_THAI
 from engine.session import get_session_file
 
 router = APIRouter()
@@ -28,12 +29,9 @@ async def api_list_jobs():
 
 @router.post("/api/jobs")
 async def api_create_job(body: CreateJobRequest):
-    state.require_shop_exists(body.shop)
-    profile = load_profile(body.shop)
-    try:
-        acc_id = account_store.normalize_account_id(body.account_id)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
+    safe_slug = state.require_shop_exists(body.shop)
+    profile = state.load_shop_profile(safe_slug)
+    acc_id = state.parse_account_id(body.account_id)
     acc_meta = account_store.get_account(profile.slug, acc_id)
     if not acc_meta:
         raise HTTPException(404, f"ไม่พบบัญชี '{acc_id}' ในร้าน {profile.name}")
@@ -53,7 +51,7 @@ async def api_create_job(body: CreateJobRequest):
         options["arrival_time"] = body.arrival_time
     if body.seat_override:
         options["seat_override"] = [s.strip().upper() for s in body.seat_override if s.strip()]
-    if body.strict_seats:
+    if body.strict_seats and options.get("seat_override"):
         options["strict_seats"] = True
 
     job = build_job_record(
@@ -81,15 +79,12 @@ async def api_create_job(body: CreateJobRequest):
 
 @router.post("/api/jobs/batch")
 async def api_create_batch_jobs(body: CreateBatchJobRequest):
-    state.require_shop_exists(body.shop)
-    profile = load_profile(body.shop)
+    safe_slug = state.require_shop_exists(body.shop)
+    profile = state.load_shop_profile(safe_slug)
 
     unique_acc_ids: List[str] = []
     for raw_aid in body.account_ids:
-        try:
-            aid = account_store.normalize_account_id(raw_aid)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
+        aid = state.parse_account_id(raw_aid)
         if aid not in unique_acc_ids:
             unique_acc_ids.append(aid)
     if not unique_acc_ids:
@@ -132,7 +127,7 @@ async def api_create_batch_jobs(body: CreateBatchJobRequest):
         options["arrival_time"] = body.arrival_time
     if body.seat_override:
         options["seat_override"] = [s.strip().upper() for s in body.seat_override if s.strip()]
-    if body.strict_seats:
+    if body.strict_seats and options.get("seat_override"):
         options["strict_seats"] = True
 
     group_id = f"grp_{uuid.uuid4().hex[:8]}" if len(acc_metas) >= 2 else None
@@ -167,93 +162,106 @@ async def api_create_batch_jobs(body: CreateBatchJobRequest):
 
 @router.patch("/api/jobs/{job_id}")
 async def api_edit_job(job_id: str, body: EditJobRequest):
-    job = state.jobs.get(job_id)
-    if not job:
-        raise HTTPException(404, "ไม่พบงานจองนี้")
-    if job.get("status") not in ("queued", "countdown"):
-        raise HTTPException(400, "แก้ไขได้เฉพาะงานที่กำลังรอเวลาเปิดจอง (queued/countdown) เท่านั้น")
+    async with state.get_lock(state.job_locks, job_id):
+        job = state.jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "ไม่พบงานจองนี้")
+        if job.get("status") not in ("queued", "countdown"):
+            raise HTTPException(400, "แก้ไขได้เฉพาะงานที่กำลังรอเวลาเปิดจอง (queued/countdown) เท่านั้น")
 
-    profile = load_profile(job["shop"])
+        profile = state.load_shop_profile(job["shop"])
 
-    new_acc_id = account_store.normalize_account_id(body.account_id or job.get("account_id"))
-    acc_meta = account_store.get_account(profile.slug, new_acc_id)
-    if not acc_meta:
-        raise HTTPException(404, f"ไม่พบบัญชี '{new_acc_id}' ในร้าน {profile.name}")
-    if not get_session_file(profile, new_acc_id).exists():
-        raise HTTPException(400, f"บัญชี '{acc_meta['label']}' ยังไม่ได้ Login LINE")
+        new_acc_id = state.parse_account_id(body.account_id or job.get("account_id"))
+        acc_meta = account_store.get_account(profile.slug, new_acc_id)
+        if not acc_meta:
+            raise HTTPException(404, f"ไม่พบบัญชี '{new_acc_id}' ในร้าน {profile.name}")
+        if not get_session_file(profile, new_acc_id).exists():
+            raise HTTPException(400, f"บัญชี '{acc_meta['label']}' ยังไม่ได้ Login LINE")
 
-    new_date_str = body.target_date if body.target_date is not None else job["target_date"]
-    td = validate_target_date(new_date_str)
+        old_date_str = job["target_date"]
+        new_date_str = body.target_date if body.target_date is not None else old_date_str
+        td = validate_target_date(new_date_str)
 
-    new_name = job["name"]
-    if body.name is not None:
-        cleaned_name = body.name.strip()
-        new_name = cleaned_name if len(cleaned_name) >= 2 else random.choice(state.RANDOM_NAMES)
+        new_name = job["name"]
+        if body.name is not None:
+            cleaned_name = body.name.strip()
+            new_name = cleaned_name if len(cleaned_name) >= 2 else random.choice(state.RANDOM_NAMES)
 
-    new_person = body.person if body.person is not None else int(job["person"])
-    new_phone = body.phone.strip() if body.phone is not None else job["phone"]
-    if not new_phone:
-        raise HTTPException(400, "กรุณาระบุเบอร์โทรศัพท์")
+        new_person = body.person if body.person is not None else int(job["person"])
+        new_phone = body.phone.strip() if body.phone is not None else job["phone"]
+        if not new_phone:
+            raise HTTPException(400, "กรุณาระบุเบอร์โทรศัพท์")
 
-    new_options = dict(job.get("options") or {})
-    if body.arrival_time is not None:
-        if body.arrival_time.strip():
-            new_options["arrival_time"] = body.arrival_time.strip()
-        else:
-            new_options.pop("arrival_time", None)
-    if body.seat_override is not None:
-        cleaned_seats = [s.strip().upper() for s in body.seat_override if s.strip()]
-        if cleaned_seats:
-            new_options["seat_override"] = cleaned_seats
-        else:
-            new_options.pop("seat_override", None)
-    if body.strict_seats is not None:
-        if body.strict_seats and new_options.get("seat_override"):
-            new_options["strict_seats"] = True
-        else:
-            new_options.pop("strict_seats", None)
+        new_options = dict(job.get("options") or {})
+        if body.arrival_time is not None:
+            if body.arrival_time.strip():
+                new_options["arrival_time"] = body.arrival_time.strip()
+            else:
+                new_options.pop("arrival_time", None)
+        if body.seat_override is not None:
+            cleaned_seats = [s.strip().upper() for s in body.seat_override if s.strip()]
+            if cleaned_seats:
+                new_options["seat_override"] = cleaned_seats
+            else:
+                new_options.pop("seat_override", None)
+                new_options.pop("strict_seats", None)
+        if body.strict_seats is not None:
+            if body.strict_seats and new_options.get("seat_override"):
+                new_options["strict_seats"] = True
+            else:
+                new_options.pop("strict_seats", None)
 
-    state.editing_job_ids.add(job_id)
-    try:
-        old_task = state.job_tasks.get(job_id)
-        if old_task and not old_task.done():
-            old_task.cancel()
-            try:
-                await old_task
-            except BaseException:
-                pass
+        state.editing_job_ids.add(job_id)
+        try:
+            old_task = state.job_tasks.get(job_id)
+            if old_task and not old_task.done():
+                old_task.cancel()
+                try:
+                    await old_task
+                except BaseException:
+                    pass
 
-        fire_at = profile.fire_at(td)
-        prewarm_at = fire_at - timedelta(seconds=profile.prewarm_secs)
-        already_open = datetime.now(TZ_THAI) >= fire_at
+            # Re-verify job still exists & wasn't terminated before cancellation took effect
+            if job_id not in state.jobs:
+                raise HTTPException(404, "งานจองนี้ถูกลบระหว่างแก้ไข")
+            if job.get("status") not in ("queued", "countdown"):
+                raise HTTPException(409, "งานเริ่มทำงานหรือจบไปแล้วระหว่างกำลังแก้ไข")
 
-        job["account_id"] = new_acc_id
-        job["account_label"] = acc_meta["label"]
-        job["name"] = new_name
-        job["person"] = new_person
-        job["phone"] = new_phone
-        job["target_date"] = new_date_str
-        job["target_date_label"] = state.thai_full(td)
-        job["options"] = new_options
-        if body.auto_open_payment is not None:
-            job["auto_open_payment"] = body.auto_open_payment
-        job["fire_at"] = fire_at.isoformat()
-        job["prewarm_at"] = prewarm_at.isoformat()
-        job["already_open"] = already_open
-        job["status"] = "queued"
-        job["session_warning"] = None
-        state.append_job_log(
-            job,
-            f"✏️ แก้ไขคิวจองแล้ว ({acc_meta['label']} · {new_name} · {new_person} คน · {new_date_str}) — ตั้งเวลาใหม่เรียบร้อย",
-        )
-        if not job.get("dry_run"):
-            state.save_jobs_to_disk()
-        state.broadcast("job_update", state.job_sse_payload(job))
-    finally:
-        state.editing_job_ids.discard(job_id)
+            fire_at = profile.fire_at(td)
+            prewarm_at = fire_at - timedelta(seconds=profile.prewarm_secs)
+            already_open = datetime.now(TZ_THAI) >= fire_at
 
-    start_job_runner(job_id)
-    return state.job_summary(job)
+            if new_date_str != old_date_str and job.get("group_id"):
+                job["group_id"] = None
+
+            job["account_id"] = new_acc_id
+            job["account_label"] = acc_meta["label"]
+            job["name"] = new_name
+            job["person"] = new_person
+            job["phone"] = new_phone
+            job["target_date"] = new_date_str
+            job["target_date_label"] = state.thai_full(td)
+            job["options"] = new_options
+            if body.auto_open_payment is not None:
+                job["auto_open_payment"] = body.auto_open_payment
+            job["fire_at"] = fire_at.isoformat()
+            job["prewarm_at"] = prewarm_at.isoformat()
+            job["already_open"] = already_open
+            job["status"] = "queued"
+            job["session_warning"] = None
+            session_watchdog.clear_job(job_id)
+            state.append_job_log(
+                job,
+                f"✏️ แก้ไขคิวจองแล้ว ({acc_meta['label']} · {new_name} · {new_person} คน · {new_date_str}) — ตั้งเวลาใหม่เรียบร้อย",
+            )
+            if not job.get("dry_run"):
+                state.save_jobs_to_disk()
+            state.broadcast("job_update", state.job_sse_payload(job))
+        finally:
+            state.editing_job_ids.discard(job_id)
+
+        start_job_runner(job_id)
+        return state.job_summary(job)
 
 
 @router.post("/api/jobs/{job_id}/retry")
@@ -284,22 +292,36 @@ async def api_retry_job(job_id: str):
 
 @router.post("/api/jobs/{job_id}/cancel")
 async def api_cancel_job(job_id: str):
-    if job_id not in state.jobs:
-        raise HTTPException(404, "ไม่พบงานจองนี้")
-    t = state.job_tasks.get(job_id)
-    if t and not t.done():
-        t.cancel()
-        return {"cancelled": True}
-    return {"cancelled": False, "status": state.jobs[job_id]["status"]}
+    async with state.get_lock(state.job_locks, job_id):
+        job = state.jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "ไม่พบงานจองนี้")
+        t = state.job_tasks.get(job_id)
+        if t and not t.done():
+            t.cancel()
+            try:
+                await t
+            except BaseException:
+                pass
+            return {"cancelled": True, "status": job.get("status")}
+        return {"cancelled": False, "status": job.get("status")}
 
 
 @router.delete("/api/jobs/{job_id}")
 async def api_delete_job(job_id: str):
-    t = state.job_tasks.get(job_id)
-    if t and not t.done():
-        raise HTTPException(400, "กรุณากดยกเลิกงานก่อนลบ")
-    removed = state.jobs.pop(job_id, None)
-    if removed and not removed.get("dry_run"):
-        state.save_jobs_to_disk()
-    state.broadcast("job_deleted", {"job_id": job_id})
+    async with state.get_lock(state.job_locks, job_id):
+        if job_id in state.editing_job_ids:
+            raise HTTPException(400, "งานนี้กำลังถูกแก้ไข กรุณารอสักครู่")
+        t = state.job_tasks.get(job_id)
+        if t and not t.done():
+            raise HTTPException(400, "กรุณากดยกเลิกงานก่อนลบ")
+        removed = state.jobs.pop(job_id, None)
+        session_watchdog.clear_job(job_id)
+        if removed and not removed.get("dry_run"):
+            state.save_jobs_to_disk()
+        state.sync_keep_awake()
+        state.broadcast("job_deleted", {"job_id": job_id})
+    lock = state.job_locks.get(job_id)
+    if lock is not None and not lock.locked() and job_id not in state.jobs:
+        state.job_locks.pop(job_id, None)
     return {"deleted": True}

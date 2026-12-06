@@ -23,11 +23,21 @@ if not exist ".venv\Scripts\python.exe" (
 if not exist "web\dist\index.html" (
   echo [INFO] Building Web UI for the first time...
   pushd web
-  if not exist "node_modules" call npm install
+  if not exist "node_modules" (
+    call npm install
+    if errorlevel 1 (
+      set "BUILD_ERR=%ERRORLEVEL%"
+      popd
+      echo [ERROR] npm install failed (code %BUILD_ERR%).
+      pause
+      exit /b 1
+    )
+  )
   call npm run build
+  set "BUILD_ERR=%ERRORLEVEL%"
   popd
-  if errorlevel 1 (
-    echo [ERROR] Web UI build failed.
+  if not "%BUILD_ERR%"=="0" (
+    echo [ERROR] Web UI build failed (code %BUILD_ERR%).
     pause
     exit /b 1
   )

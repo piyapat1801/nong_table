@@ -44,8 +44,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
     const map = new Map<string, string>();
     for (const it of items) {
       if (filterShop !== 'all' && (it.shop || 'ratchhour') !== filterShop) continue;
-      if (it.account_id) {
-        map.set(it.account_id, it.account_label || it.account_id);
+      const aid = it.account_id || 'default';
+      const label = it.account_label || (aid === 'default' ? 'บัญชีหลัก' : aid);
+      if (!map.has(aid) || (it.account_label && map.get(aid) === aid)) {
+        map.set(aid, label);
       }
     }
     return Array.from(map.entries());

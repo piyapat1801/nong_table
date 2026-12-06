@@ -10,7 +10,8 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ShopDateOption, ShopInfo, SseConnectionState, TelegramStatus } from '@/types';
-import { cn, formatBangkokClock } from '@/lib/utils';
+import { LiveIctClock } from '@/hooks/useNow';
+import { cn } from '@/lib/utils';
 import { Badge, Button } from './ui';
 
 export interface TopHeaderProps {
@@ -20,7 +21,6 @@ export interface TopHeaderProps {
   keepAwakeActive: boolean;
   telegramStatus: TelegramStatus | null;
   sseState: SseConnectionState;
-  nowMs: number;
   selectedDateObj: ShopDateOption | null;
   submitting: boolean;
   canSubmit: boolean;
@@ -36,7 +36,6 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   keepAwakeActive,
   telegramStatus,
   sseState,
-  nowMs,
   selectedDateObj,
   submitting,
   canSubmit,
@@ -139,7 +138,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 )}
               />
               <Wifi className="hidden h-3 w-3 text-emerald-400/80 md:inline" />
-              <span className="hidden sm:inline">ICT {formatBangkokClock(nowMs)}</span>
+              <span className="hidden sm:inline">
+                <LiveIctClock />
+              </span>
               <span className="text-[11px] sm:hidden">
                 {sseState === 'connected' ? 'Live' : '...'}
               </span>
