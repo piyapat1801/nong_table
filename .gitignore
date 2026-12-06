@@ -1,0 +1,32 @@
+# Secrets & live browser sessions (NEVER commit)
+.env
+.env.*
+!.env.example
+sessions/
+session.json
+captured_request.json
+
+# Runtime state & logs
+logs/
+booking_history.json
+scheduled_jobs.json
+presets.json
+*.tmp
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node / Frontend build
+web/node_modules/
+web/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

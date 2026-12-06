@@ -1,0 +1,115 @@
+"""Session — ตรวจว่า session ยังใช้ได้ + renew ด้วย LINE login (รองรับ Multi-account)"""
+import json
+from pathlib import Path
+from typing import Optional
+
+from playwright.async_api import async_playwright
+
+from .accounts import (
+    DEFAULT_ACCOUNT_ID,
+    LEGACY_ROOT_SESSION,
+    ROOT_DIR,
+    get_account_session_file,
+    get_sessions_dir,
+)
+
+SESSIONS_DIR = get_sessions_dir()
+SESSION_FILE = LEGACY_ROOT_SESSION  # legacy default (ratchhour)
+
+
+def get_session_file(
+    profile_or_slug=None,
+    account_id: Optional[str] = None,
+    *,
+    for_write: bool = False,
+) -> Path:
+    """คืน path ของ session แยกต่อร้านและบัญชี (sessions/<slug>/<account_id>.json)
+    auto-migrate จาก sessions/<slug>.json เดิมเป็น default อัตโนมัติ (แบบไม่ลบไฟล์เก่า)
+    """
+    return get_account_session_file(profile_or_slug, account_id, for_write=for_write)
+
+
+async def check_session(profile, logger=None, *, account_id: Optional[str] = None) -> bool:
+    """โหลดหน้าจองทดสอบ — ตรวจว่าฟอร์มโหลดขึ้นจริงและไม่ redirect ไป login"""
+    sess = get_session_file(profile, account_id)
+    if not sess.exists():
+        return False
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            ctx  = await browser.new_context(
+                storage_state=str(sess), **profile.ctx_opts()
+            )
+            page = await ctx.new_page()
+            await page.goto(profile.booking_url,
+                            wait_until="domcontentloaded", timeout=15000)
+            # 1) เช็ค NextAuth /api/auth/session ก่อน (ทำงานได้ 24 ชม. แม้นอกเวลาเปิดจองที่เว็บซ่อนฟอร์ม)
+            try:
+                auth_state = await page.evaluate("""async () => {
+                    try {
+                        const r = await fetch('/api/auth/session');
+                        if (!r.ok) return null;
+                        const d = await r.json();
+                        return !!(d && d.user);
+                    } catch { return null; }
+                }""")
+                if auth_state is not None:
+                    if logger:
+                        logger.debug("check_session (/api/auth/session): ok=%s url=%s", auth_state, page.url)
+                    return bool(auth_state)
+            except Exception:
+                pass
+
+            # 2) Fallback สำหรับร้านที่ไม่ใช่ NextAuth: เช็ค selector + URL
+            ready_sel = profile.selectors.get("session_ready") or profile.sel("name")
+            try:
+                await page.wait_for_selector(ready_sel, timeout=8000)
+            except Exception:
+                if logger:
+                    logger.debug("check_session: ready selector not found (url=%s)", page.url)
+                return False
+            url = page.url.lower()
+            ok = not any(k in url for k in ("/auth", "login", "signin", "sign-in", "line.me"))
+            if logger:
+                logger.debug("check_session: url=%s ok=%s", page.url, ok)
+            return ok
+        except Exception as e:
+            if logger:
+                logger.debug("check_session error: %s", e)
+            return False
+        finally:
+            await browser.close()
+
+
+async def renew_session(profile, logger=None, *, account_id: Optional[str] = None):
+    """เปิด browser แบบ visible ให้ login ด้วย LINE แล้วบันทึก session ใหม่"""
+    msg = [
+        "\n  🌐 เปิด browser สำหรับ login...",
+        "  ─────────────────────────────────────────────",
+        "  1. Login ด้วย LINE ในหน้าต่างที่เปิดขึ้น",
+        "  2. เมื่อเห็นหน้าจองโต๊ะแล้ว กลับมากด Enter ที่นี่",
+        "  ─────────────────────────────────────────────",
+    ]
+    for m in msg:
+        (logger.info if logger else print)(m)
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=False, args=["--start-maximized"])
+        try:
+            ctx  = await browser.new_context(viewport={"width": 430, "height": 932})
+            page = await ctx.new_page()
+            await page.goto(profile.booking_url)
+            input("\n  กด Enter เมื่อ login สำเร็จแล้ว...")
+            storage = await ctx.storage_state()
+            sess = get_session_file(profile, account_id, for_write=True)
+            tmp = sess.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(storage, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(sess)
+            if logger:
+                try:
+                    rel = sess.relative_to(ROOT_DIR)
+                except Exception:
+                    rel = sess
+                logger.info("  ✅ บันทึก session แล้ว → %s", rel)
+        finally:
+            await browser.close()

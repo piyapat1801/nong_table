@@ -1,0 +1,43 @@
+{
+  "name": "Ratch Hour",
+  "driver": "ratchhour",
+  "booking_url": "https://ratchhour.com/services/tables/order",
+  "trpc_url": "https://ratchhour.com/api/trpc/table.createTableOrder?batch=1",
+  "timing": {
+    "open_hour": 12,
+    "open_minute": 0,
+    "advance_days": 7,
+    "prewarm_secs": 90,
+    "fire_margin_ms": 15,
+    "rtt_lead": true,
+    "resync_before_secs": 8,
+    "block_assets": true,
+    "burst_offsets_ms": [0, 35, 90]
+  },
+  "viewport": { "width": 390, "height": 844 },
+  "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  "selectors": {
+    "name": "input[name=\"name\"]",
+    "person": "input[name=\"person\"]",
+    "phone": "input[name=\"contactPhone\"]",
+    "note": "textarea[placeholder=\"ไม่ระบุ\"]",
+    "date_trigger": "[aria-haspopup=\"dialog\"]",
+    "calendar": ".rdp",
+    "calendar_caption": "[aria-live=\"polite\"]",
+    "next_month": "button[name=\"next-month\"]",
+    "day_button": "button.rdp-button_reset:not([disabled])",
+    "plan_checkbox": "input[type=\"checkbox\"]",
+    "submit_advance": "button:has-text(\"จองโต๊ะล่วงหน้า\")",
+    "captcha_section": "section:not(.hidden)",
+    "confirm": "button:has-text(\"ยืนยันการจองที่นั่ง\"):not([disabled])"
+  },
+  "payload": {
+    "date_time_suffix": "T12:00:00.000Z",
+    "extra": { "categorySelections": [] }
+  },
+  "defaults": {
+    "phone": "0956354614"
+  },
+  "parallel_shots": 2,
+  "max_retries": 3
+}

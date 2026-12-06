@@ -1,0 +1,68 @@
+{
+  "name": "PRAAO รัชโยธิน",
+  "driver": "praao",
+  "booking_url": "https://praao-ratchayothin.com/services/tables/order",
+  "trpc_url": "https://praao-ratchayothin.com/api/trpc/table.createTableOrder?batch=1",
+  "timing": {
+    "open_hour": 0,
+    "open_minute": 0,
+    "advance_days": 6,
+    "select_days": 7,
+    "prewarm_secs": 90,
+    "fire_margin_ms": 10,
+    "rtt_lead": true,
+    "resync_before_secs": 8,
+    "block_assets": true,
+    "burst_offsets_ms": [-15, 10, 40, 80]
+  },
+  "viewport": { "width": 390, "height": 844 },
+  "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  "selectors": {
+    "session_ready": "button:has-text(\"ดำเนินการต่อ\"), input[name=\"name\"]",
+    "name": "input[name=\"name\"]",
+    "phone": "input[name=\"contactPhone\"]",
+    "note": "textarea[placeholder=\"ไม่ระบุ\"]",
+    "plan_radio": "input[type=\"radio\"]",
+    "proceed": "button:has-text(\"ดำเนินการต่อ\"):not([disabled])",
+    "submit_pay": "button:has-text(\"ชำระเงิน\")",
+    "captcha_section": "section:not(.hidden)",
+    "confirm": "button:has-text(\"ยืนยันการจองที่นั่ง\"):not([disabled])"
+  },
+  "payload": {
+    "date_time_suffix": "T12:00:00.000Z",
+    "extra": { "categorySelections": [] }
+  },
+  "defaults": {
+    "phone": "0956354614",
+    "arrival_time": "20:30"
+  },
+  "arrival_plans": [
+    { "time": "20:30", "label": "รับโต๊ะไม่เกิน 20:30 (ฟรี)" },
+    { "time": "21:00", "label": "รับโต๊ะไม่เกิน 21:00 (+199 บาท)" },
+    { "time": "22:00", "label": "รับโต๊ะไม่เกิน 22:00 (+299 บาท)" }
+  ],
+  "seat_rules": {
+    "max_tables_weekend": 3,
+    "max_tables_weekday": 5,
+    "fallback_any_group": true,
+    "exclude_sofa_in_fallback": true,
+    "stage_center": [520, 380],
+    "preferred_groups": [
+      ["RR1", "RR2"],
+      ["L22", "LL22", "LL23"],
+      ["L24", "LL25", "L25"],
+      ["RR3", "R1", "R2"],
+      ["LL24", "L23"],
+      ["R3", "R4", "RR4"],
+      ["L21", "LL20", "LL21"],
+      ["RR5", "RR6", "RR7"],
+      ["RR8", "R5", "RR9"],
+      ["LL18", "L18", "LL19", "L19", "L20"],
+      ["LL15", "LL16"],
+      ["RR10", "RR11"],
+      ["RR12", "RR13"]
+    ]
+  },
+  "parallel_shots": 1,
+  "max_retries": 3
+}
